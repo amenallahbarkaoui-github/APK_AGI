@@ -175,6 +175,8 @@ class ProgressManager:
 
     def add_listener(self, callback) -> None:
         with self._lock:
+            if callback in self._listeners:
+                return
             self._listeners.append(callback)
 
     def _notify(self, event: str, task: TaskProgress, listeners: list | None = None) -> None:

@@ -2061,7 +2061,11 @@ def build_graph(config: AppConfig, project: Project, checkpointer=None):
     # Fixed ratio: compact at 50% of context window
     COMPACTION_RATIO = 0.50
     compaction_threshold = int(ctx_window * COMPACTION_RATIO)
-    _compactor = Compactor(token_threshold=compaction_threshold, keep_recent=20)
+    _compactor = Compactor(
+        token_threshold=compaction_threshold,
+        keep_recent=20,
+        context_window=ctx_window,
+    )
 
     # Build tool node
     tool_node = ToolNode(ALL_TOOLS)

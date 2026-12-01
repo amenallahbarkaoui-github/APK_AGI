@@ -1,14 +1,21 @@
 """Auto-compact — summarize conversation context when it grows too large.
 
-When the message history exceeds a token threshold (default 160 000 tokens,
-tuned for the GLM-5.1 204k context window), the compactor:
+The token threshold comes from the caller. The graph sets it to half of the
+configured context window at runtime. ``DEFAULT_TOKEN_THRESHOLD`` is only the
+fallback used when a caller does not pass one.
+
+When the counted history, including tool-schema overhead, exceeds that
+threshold, the compactor:
 
 1. Extracts the full conversation history
-2. Sends it to the LLM with a compact/summary prompt
+2. Sends it to the summary LLM with a compact/summary prompt
 3. Replaces the old messages with:
    - The original system prompt
    - A compact summary message
    - The last N recent messages (to preserve immediate context)
+
+The kept tail is snapped back to a tool-call boundary, and a failed summary
+falls back to trimming until the result is under the threshold.
 
 This lets the agent keep working on long tasks without hitting context limits
 or degrading quality.
@@ -162,12 +169,12 @@ Produce a structured summary following the format described in your instructions
 # Compactor
 # ---------------------------------------------------------------------------
 
-# Configurable thresholds — actual token_threshold is computed dynamically in
-# graph.py as context_window × 50% (COMPACTION_RATIO).  The constant below is
-# only a fallback default if no context window information is available.
-DEFAULT_TOKEN_THRESHOLD = 100_000  # Fallback — overridden by dynamic context_window × 50%
+# The graph passes token_threshold as context_window × 50%. This constant is
+# only used when a caller does not supply a threshold.
+DEFAULT_TOKEN_THRESHOLD = 100_000
 KEEP_RECENT_MESSAGES = 20  # Keep the last N messages for immediate context
 MIN_MESSAGES_TO_COMPACT = 30  # Don't compact if fewer messages than this
+_TOOL_BODY_CAP = 1500
 
 
 class Compactor:
@@ -177,55 +184,86 @@ class Compactor:
         self,
         token_threshold: int = DEFAULT_TOKEN_THRESHOLD,
         keep_recent: int = KEEP_RECENT_MESSAGES,
+        *,
+        summary_llm=None,
+        context_window: int = 0,
     ):
         self.token_threshold = token_threshold
         self.keep_recent = keep_recent
         self.compact_count = 0
         self.last_token_count = 0
-        self._last_compact_msg_count = 0  # message count at last compaction
+        self._last_compact_msg_count = 0  # message count after the last compaction
+        self.summary_llm = summary_llm
+        self.context_window = int(context_window or 0)
+        self.tool_schema_tokens = 0
+
+    def set_tool_schema_tokens(self, tokens: int) -> None:
+        """Record bound tool-schema overhead. The graph sets this once."""
+        try:
+            value = int(tokens or 0)
+        except (TypeError, ValueError):
+            value = 0
+        self.tool_schema_tokens = max(0, value)
+
+    def set_summary_llm(self, llm) -> None:
+        """Use a dedicated summary model. WS3 passes the non-thinking LLM here."""
+        self.summary_llm = llm
+
+    def _counted_tokens(self, message_tokens: int | None = None) -> int:
+        base = self.last_token_count if message_tokens is None else int(message_tokens)
+        return base + int(self.tool_schema_tokens or 0)
 
     def should_compact(self, messages: list[BaseMessage]) -> bool:
         """Check if the conversation needs compaction.
 
-        Includes a cooldown: won't re-compact until at least 10 new messages
-        have been added since the last compaction.  This prevents the expensive
-        compaction LLM call from firing on every turn when the context stays
-        near the threshold.
+        Token counting and the 150% emergency check run before the minimum
+        message gate, so a short but huge history still compacts.
 
-        Emergency override: if token count exceeds 150% of threshold, compact
-        immediately regardless of cooldown — context is critically full.
+        Cooldown (10 new messages since the last compact) is skipped while the
+        counted size is still at or above the threshold.
         """
-        if len(messages) < MIN_MESSAGES_TO_COMPACT:
-            return False
-
         self.last_token_count = count_message_tokens(messages)
-
-        # Emergency: always compact if >150% of threshold (context critically full)
-        if self.last_token_count >= int(self.token_threshold * 1.5):
+        total = self._counted_tokens(self.last_token_count)
+        threshold = int(self.token_threshold or 0)
+        if threshold > 0 and total >= int(threshold * 1.5):
             logger.warning(
                 "Emergency compaction: %d tokens (%.0f%% of threshold)",
-                self.last_token_count,
-                self.last_token_count / self.token_threshold * 100,
+                total,
+                total / threshold * 100,
             )
             return True
 
-        # Normal cooldown — require 10+ new messages since last compaction
-        if self._last_compact_msg_count and len(messages) - self._last_compact_msg_count < 10:
+        if len(messages) < MIN_MESSAGES_TO_COMPACT:
             return False
 
-        return self.last_token_count >= self.token_threshold
+        over_threshold = threshold > 0 and total >= threshold
+        within_cooldown = bool(
+            self._last_compact_msg_count
+            and len(messages) - self._last_compact_msg_count < 10
+        )
+        if within_cooldown and not over_threshold:
+            return False
+        return over_threshold
 
     def estimate_tokens(self, messages: list[BaseMessage]) -> int:
         """Estimate token count without storing it."""
         return count_message_tokens(messages)
 
-    def compact(self, messages: list[BaseMessage], llm, *, agent_state: dict | None = None) -> list[BaseMessage]:
+    def compact(
+        self,
+        messages: list[BaseMessage],
+        llm,
+        *,
+        agent_state: dict | None = None,
+        summary_llm=None,
+    ) -> list[BaseMessage]:
         """Compact the conversation by summarizing old messages.
 
         Args:
             messages: Full message list from the agent state
-            llm: The LLM instance to use for summarization
+            llm: The LLM instance to use for summarization when no summary model is set
             agent_state: Optional agent state dict with findings/patches for fallback
+            summary_llm: Optional non-thinking summary model. Falls back to ``llm``.
 
         Returns:
             New message list: [SystemPrompt, CompactSummary, ...recent_messages]
@@ -235,9 +273,6 @@ class Compactor:
             len(messages),
             self.last_token_count or count_message_tokens(messages),
         )
-
-        # Record message count for cooldown tracking
-        self._last_compact_msg_count = len(messages)
 
         # Separate system prompt from conversation
         system_msg = None
@@ -252,9 +287,10 @@ class Compactor:
             logger.info("Not enough messages to compact after excluding recent.")
             return messages
 
-        # Split: old messages to summarize, recent to keep
-        old_messages = conversation[: -self.keep_recent]
-        recent_messages = conversation[-self.keep_recent :]
+        old_messages, recent_messages = _split_keep_recent(conversation, self.keep_recent)
+        if not old_messages:
+            logger.info("Not enough messages to compact after excluding recent.")
+            return messages
 
         # If the old messages are huge, skip the LLM summarization entirely
         # (the LLM call itself would hang trying to process too many tokens).
@@ -270,25 +306,24 @@ class Compactor:
                 old_tokens,
             )
             self.compact_count += 1
-            return _sanitize_compacted(
-                _fallback_trim(messages, system_msg, recent_messages, old_messages,
-                               agent_state=agent_state)
+            return self._finalize_fallback(
+                messages, system_msg, recent_messages, old_messages, agent_state
             )
 
         # Build summary prompt
         compact_prompt = build_compact_prompt(old_messages)
+        active_llm = summary_llm if summary_llm is not None else self.summary_llm
+        if active_llm is None:
+            active_llm = llm
 
         try:
             # Use LLM to summarize — retry once on empty response
             summary_text = ""
             for _attempt in range(2):
-                from apk_agent.llm.provider import suppress_reasoning_capture
-
-                with suppress_reasoning_capture():
-                    summary_response = llm.invoke([
-                        SystemMessage(content=COMPACT_SYSTEM_PROMPT),
-                        HumanMessage(content=compact_prompt),
-                    ])
+                summary_response = self._invoke_summary(active_llm, [
+                    SystemMessage(content=COMPACT_SYSTEM_PROMPT),
+                    HumanMessage(content=compact_prompt),
+                ])
 
                 # Handle content that might be a string or list of parts
                 raw_content = summary_response.content
@@ -306,9 +341,8 @@ class Compactor:
 
             if not summary_text:
                 logger.warning("Compactor returned empty summary after retries. Using fallback trim.")
-                return _sanitize_compacted(
-                    _fallback_trim(messages, system_msg, recent_messages, old_messages,
-                                   agent_state=agent_state)
+                return self._finalize_fallback(
+                    messages, system_msg, recent_messages, old_messages, agent_state
                 )
 
             self.compact_count += 1
@@ -345,15 +379,71 @@ class Compactor:
                 self.last_token_count - new_token_count,
             )
 
-            return _sanitize_compacted(new_messages)
+            return self._finalize(new_messages)
 
         except Exception as e:
             logger.error("Auto-compact failed: %s", e)
             # Fallback: just trim old messages without LLM summary
-            return _sanitize_compacted(
-                _fallback_trim(messages, system_msg, recent_messages, old_messages,
-                               agent_state=agent_state)
+            return self._finalize_fallback(
+                messages, system_msg, recent_messages, old_messages, agent_state
             )
+
+    def _invoke_summary(self, llm, prompt_messages: list[BaseMessage]):
+        from apk_agent.llm.provider import invoke_with_deadline, suppress_reasoning_capture
+
+        with suppress_reasoning_capture():
+            return invoke_with_deadline(
+                llm,
+                prompt_messages,
+                llm=llm,
+                deadline_sec=_summary_deadline(llm),
+            )
+
+    def _finalize(self, new_messages: list[BaseMessage]) -> list[BaseMessage]:
+        cleaned = _sanitize_compacted(new_messages)
+        self._last_compact_msg_count = len(cleaned)
+        return cleaned
+
+    def _finalize_fallback(
+        self,
+        original: list[BaseMessage],
+        system_msg: SystemMessage | None,
+        recent: list[BaseMessage],
+        old: list[BaseMessage],
+        agent_state: dict | None,
+    ) -> list[BaseMessage]:
+        trimmed = _fallback_trim(
+            original, system_msg, recent, old, agent_state=agent_state
+        )
+        trimmed = self._trim_until_under(trimmed)
+        return self._finalize(trimmed)
+
+    def _trim_until_under(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        threshold = int(self.token_threshold or 0)
+        if threshold <= 0:
+            return messages
+
+        trimmed = list(messages)
+        if not _over_threshold(trimmed, threshold, self.tool_schema_tokens):
+            return trimmed
+
+        for index, msg in enumerate(list(trimmed)):
+            if not isinstance(msg, ToolMessage):
+                continue
+            text = _message_text(msg)
+            if len(text) > _TOOL_BODY_CAP:
+                trimmed[index] = _with_content(msg, text[:_TOOL_BODY_CAP])
+            if not _over_threshold(trimmed, threshold, self.tool_schema_tokens):
+                return trimmed
+
+        guard = 0
+        while _over_threshold(trimmed, threshold, self.tool_schema_tokens) and guard < len(messages) + 5:
+            guard += 1
+            nxt = _drop_oldest_non_system_pair(trimmed)
+            if len(nxt) >= len(trimmed):
+                break
+            trimmed = nxt
+        return trimmed
 
     def get_stats(self) -> dict[str, Any]:
         """Return compactor statistics."""
@@ -365,6 +455,100 @@ class Compactor:
         }
 
 
+def _summary_deadline(llm) -> float:
+    try:
+        from apk_agent.llm.provider import _call_deadline_for
+
+        return float(_call_deadline_for(llm))
+    except Exception:
+        return float(getattr(llm, "llm_call_deadline_sec", 600) or 600)
+
+
+def _split_keep_recent(
+    conversation: list[BaseMessage],
+    keep_recent: int,
+) -> tuple[list[BaseMessage], list[BaseMessage]]:
+    """Keep the tail, walking backward so it never opens on an orphan ToolMessage."""
+    if keep_recent <= 0:
+        return list(conversation), []
+    if len(conversation) <= keep_recent:
+        return [], list(conversation)
+    split = len(conversation) - keep_recent
+    while split > 0 and isinstance(conversation[split], ToolMessage):
+        split -= 1
+    return list(conversation[:split]), list(conversation[split:])
+
+
+def _message_text(msg: BaseMessage) -> str:
+    content = msg.content or ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and "text" in part:
+                parts.append(str(part["text"]))
+            else:
+                parts.append(str(part))
+        return " ".join(parts)
+    return str(content)
+
+
+def _with_content(msg: BaseMessage, content: str) -> BaseMessage:
+    if hasattr(msg, "model_copy"):
+        return msg.model_copy(update={"content": content})
+    msg.content = content
+    return msg
+
+
+def _over_threshold(messages: list[BaseMessage], threshold: int, tool_schema_tokens: int) -> bool:
+    return count_message_tokens(messages) + int(tool_schema_tokens or 0) >= int(threshold)
+
+
+def _tool_call_id(tool_call: Any) -> str:
+    if isinstance(tool_call, dict):
+        return str(tool_call.get("id") or "")
+    return str(getattr(tool_call, "id", "") or "")
+
+
+def _drop_oldest_non_system_pair(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Drop the oldest non-system exchange, keeping a tool-call group together."""
+    start = 0
+    while start < len(messages) and isinstance(messages[start], SystemMessage):
+        start += 1
+    if start >= len(messages):
+        return messages
+
+    end = start + 1
+    first = messages[start]
+    if isinstance(first, AIMessage) and first.tool_calls:
+        ids = {_tool_call_id(tc) for tc in first.tool_calls if _tool_call_id(tc)}
+        while end < len(messages) and isinstance(messages[end], ToolMessage):
+            tid = getattr(messages[end], "tool_call_id", None)
+            if ids and tid not in ids:
+                break
+            end += 1
+        return messages[:start] + messages[end:]
+
+    if (
+        end < len(messages)
+        and isinstance(messages[end], AIMessage)
+        and messages[end].tool_calls
+    ):
+        ids = {_tool_call_id(tc) for tc in messages[end].tool_calls if _tool_call_id(tc)}
+        end += 1
+        while end < len(messages) and isinstance(messages[end], ToolMessage):
+            tid = getattr(messages[end], "tool_call_id", None)
+            if ids and tid not in ids:
+                break
+            end += 1
+        return messages[:start] + messages[end:]
+
+    if end < len(messages) and not isinstance(messages[end], SystemMessage):
+        end = start + 2
+    return messages[:start] + messages[end:]
+
+
 def _sanitize_compacted(messages: list[BaseMessage]) -> list[BaseMessage]:
     """Sanitize messages after compaction to prevent API errors.
 
@@ -372,6 +556,7 @@ def _sanitize_compacted(messages: list[BaseMessage]) -> list[BaseMessage]:
     - ToolMessages with missing/empty name field (Gemini requirement)
     - Orphaned ToolMessages whose parent AIMessage was compacted away
     - AIMessage.tool_calls with empty names
+    - Assistant tool_calls whose results were dropped
     """
     # Build tool_id→name mapping from AIMessage tool_calls
     id_to_name: dict[str, str] = {}
@@ -401,7 +586,27 @@ def _sanitize_compacted(messages: list[BaseMessage]) -> list[BaseMessage]:
                 continue
         cleaned.append(msg)
 
-    return cleaned
+    present_ids = {
+        msg.tool_call_id
+        for msg in cleaned
+        if isinstance(msg, ToolMessage) and getattr(msg, "tool_call_id", None)
+    }
+    stripped: list[BaseMessage] = []
+    for msg in cleaned:
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            kept = [tc for tc in msg.tool_calls if _tool_call_id(tc) in present_ids]
+            invalid = list(getattr(msg, "invalid_tool_calls", None) or [])
+            kept_invalid = [tc for tc in invalid if _tool_call_id(tc) in present_ids]
+            if len(kept) != len(msg.tool_calls) or len(kept_invalid) != len(invalid):
+                updates: dict[str, Any] = {"tool_calls": kept}
+                if invalid:
+                    updates["invalid_tool_calls"] = kept_invalid
+                if hasattr(msg, "model_copy"):
+                    msg = msg.model_copy(update=updates)
+                else:
+                    msg.tool_calls = kept
+        stripped.append(msg)
+    return stripped
 
 
 def _fallback_trim(
