@@ -9,6 +9,7 @@ The orchestrator:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import threading
@@ -135,6 +136,150 @@ def _project_scope_key(project: Project) -> str:
 # Message sanitizer — fix API-breaking message patterns
 # ---------------------------------------------------------------------------
 
+def _copy_message(msg):
+    """Return a detached message so checkpoint objects are never mutated."""
+    copier = getattr(msg, "model_copy", None)
+    if copier is not None:
+        try:
+            return copier(deep=True)
+        except TypeError:
+            return copier()
+    return copy.deepcopy(msg)
+
+
+def _tool_call_signature(calls) -> tuple:
+    items = []
+    for tc in calls or []:
+        if not isinstance(tc, dict):
+            items.append(("?", "", str(tc)))
+            continue
+        args = tc.get("args", tc.get("function"))
+        try:
+            args_key = json.dumps(args, sort_keys=True, default=str)
+        except TypeError:
+            args_key = str(args)
+        items.append((str(tc.get("id") or ""), str(tc.get("name") or ""), args_key))
+    return tuple(items)
+
+
+def _message_payload_changed(before, after) -> bool:
+    if type(before) is not type(after):
+        return True
+    if getattr(before, "content", None) != getattr(after, "content", None):
+        return True
+    if isinstance(after, AIMessage):
+        if _tool_call_signature(getattr(before, "tool_calls", None)) != _tool_call_signature(after.tool_calls):
+            return True
+        before_invalid = getattr(before, "invalid_tool_calls", None) or []
+        after_invalid = getattr(after, "invalid_tool_calls", None) or []
+        if _tool_call_signature(before_invalid) != _tool_call_signature(after_invalid):
+            return True
+        before_raw = (getattr(before, "additional_kwargs", None) or {}).get("tool_calls")
+        after_raw = (after.additional_kwargs or {}).get("tool_calls")
+        if _tool_call_signature(before_raw) != _tool_call_signature(after_raw):
+            return True
+    if isinstance(after, ToolMessage):
+        if getattr(before, "tool_call_id", None) != after.tool_call_id:
+            return True
+        if getattr(before, "name", None) != getattr(after, "name", None):
+            return True
+    return False
+
+
+def _sync_tool_call_kwargs(msg: AIMessage, calls: list) -> None:
+    keep_ids = {str(tc.get("id") or "") for tc in calls if tc.get("id")}
+    ak = dict(msg.additional_kwargs or {})
+    raw = ak.get("tool_calls")
+    if isinstance(raw, list):
+        ak["tool_calls"] = [
+            tc for tc in raw
+            if isinstance(tc, dict) and str(tc.get("id") or "") in keep_ids
+        ]
+        if not ak["tool_calls"]:
+            ak.pop("tool_calls", None)
+    elif not calls:
+        ak.pop("tool_calls", None)
+    msg.additional_kwargs = ak
+    msg.tool_calls = calls
+    invalid = [
+        tc for tc in (getattr(msg, "invalid_tool_calls", None) or [])
+        if str(tc.get("id") or "") in keep_ids
+    ]
+    if hasattr(msg, "invalid_tool_calls"):
+        msg.invalid_tool_calls = invalid
+    if isinstance(msg.content, list):
+        filtered = []
+        for block in msg.content:
+            if isinstance(block, dict) and block.get("type") in {"tool_use", "tool_call"}:
+                if str(block.get("id") or "") not in keep_ids:
+                    continue
+            filtered.append(block)
+        msg.content = filtered
+
+
+def _checkpoint_message_repairs(original: list, sanitized: list) -> list:
+    """Messages that should be written back so a checkpoint is repaired once.
+
+    Synthetic tool results are new. Edited history keeps its id so the reducer
+    replaces the checkpoint copy instead of appending a second copy.
+    """
+    original_tool_ids = {
+        msg.tool_call_id
+        for msg in original
+        if isinstance(msg, ToolMessage) and msg.tool_call_id
+    }
+    original_by_id = {}
+    for msg in original:
+        mid = getattr(msg, "id", None)
+        if mid:
+            original_by_id[str(mid)] = msg
+
+    repairs = []
+    seen_ids: set[str] = set()
+    seen_tool_ids = set(original_tool_ids)
+    for msg in sanitized:
+        if isinstance(msg, ToolMessage) and msg.tool_call_id and msg.tool_call_id not in seen_tool_ids:
+            repairs.append(msg)
+            seen_tool_ids.add(msg.tool_call_id)
+            continue
+        mid = getattr(msg, "id", None)
+        if not mid or str(mid) in seen_ids or str(mid) not in original_by_id:
+            continue
+        if _message_payload_changed(original_by_id[str(mid)], msg):
+            repairs.append(msg)
+            seen_ids.add(str(mid))
+    return repairs
+
+
+def _truncate_tool_text(content: str, head: int, tail: int) -> str:
+    skipped = len(content) - head - tail
+    return f"{content[:head]}\n\n... [{skipped} chars omitted] ...\n\n{content[-tail:]}"
+
+
+def _truncate_old_tool_messages(
+    messages: list,
+    *,
+    max_chars: int,
+    head: int,
+    tail: int,
+    recent: int,
+) -> None:
+    """Truncate old tool results in place on the request list, keeping message ids."""
+    cutoff = len(messages) - recent
+    for index, msg in enumerate(messages):
+        if index >= cutoff:
+            break
+        if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
+            continue
+        if len(msg.content) <= max_chars:
+            continue
+        updated = _copy_message(msg)
+        updated.content = _truncate_tool_text(msg.content, head, tail)
+        if getattr(msg, "id", None):
+            updated.id = msg.id
+        messages[index] = updated
+
+
 def _sanitize_messages(messages: list) -> list:
     """Fix message sequences that would cause API errors.
 
@@ -147,6 +292,8 @@ def _sanitize_messages(messages: list) -> list:
        when interrupted mid-tool-execution — Anthropic API requires every
        tool_use to have a corresponding tool_result in the next message)
     """
+    messages = [_copy_message(msg) for msg in messages]
+
     # --- Pass 0: Fix null content ---
     # LangChain sometimes creates messages with content=None (e.g. tool-only
     # AI responses). The API rejects null — must be string or array.
@@ -202,6 +349,24 @@ def _sanitize_messages(messages: list) -> list:
             if not getattr(msg, "name", None):
                 msg.name = _tool_id_to_name.get(msg.tool_call_id, "unknown_tool")
 
+    seen_call_ids: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, AIMessage) or not msg.tool_calls:
+            continue
+        unique = []
+        for tc in msg.tool_calls:
+            tid = str(tc.get("id") or "")
+            if not tid or tid in seen_call_ids:
+                continue
+            seen_call_ids.add(tid)
+            unique.append(tc)
+        if len(unique) != len(list(msg.tool_calls)):
+            logger.info(
+                "Deduped %d duplicate tool_call ids",
+                len(list(msg.tool_calls)) - len(unique),
+            )
+        _sync_tool_call_kwargs(msg, unique)
+
     # --- Pass 1: Fix content array size ---
     pass1 = []
     dropped_tool_ids: set[str] = set()
@@ -242,8 +407,9 @@ def _sanitize_messages(messages: list) -> list:
                     content=new_content,
                     tool_calls=new_tool_calls,
                     id=msg.id,
-                    additional_kwargs=msg.additional_kwargs,
+                    additional_kwargs=dict(msg.additional_kwargs or {}),
                 )
+                _sync_tool_call_kwargs(new_msg, list(new_tool_calls))
                 pass1.append(new_msg)
                 if dropped:
                     logger.info(
@@ -308,18 +474,40 @@ def _sanitize_messages(messages: list) -> list:
                     all_ai_tool_ids.add(tid)
 
     pass3 = []
+    emitted_results: set[str] = set()
     for msg in sanitized:
         if isinstance(msg, ToolMessage):
             tid = msg.tool_call_id or ""
-            if not tid or tid not in all_ai_tool_ids:
+            if not tid or tid not in all_ai_tool_ids or tid in emitted_results:
                 logger.debug(
                     "Dropping orphaned ToolMessage (tool_call_id=%r not in any AIMessage)",
                     tid[:20] if tid else "<empty>",
                 )
                 continue
+            emitted_results.add(tid)
         pass3.append(msg)
 
-    return pass3
+    # Place each tool result immediately after the assistant call it answers.
+    # Request copies stay stable even when the checkpoint appended a repair later.
+    tool_results: dict[str, ToolMessage] = {}
+    rest: list = []
+    for msg in pass3:
+        if isinstance(msg, ToolMessage) and msg.tool_call_id:
+            tool_results.setdefault(msg.tool_call_id, msg)
+        else:
+            rest.append(msg)
+    ordered: list = []
+    used: set[str] = set()
+    for msg in rest:
+        ordered.append(msg)
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                tid = str(tc.get("id") or "")
+                result = tool_results.get(tid)
+                if result is not None and tid not in used:
+                    ordered.append(result)
+                    used.add(tid)
+    return ordered
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +570,8 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
 
     def agent_node(state: AgentState) -> dict:
         _notebook["iteration"] += 1
-        messages = list(state["messages"])
+        original_messages = list(state["messages"])
+        messages = list(original_messages)
         if not messages or not isinstance(messages[0], SystemMessage):
             sub_prompt = (
                 f"You are the {agent_def.role}.\n\n"
@@ -415,25 +604,15 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
         # Sanitize to prevent content array > 5 elements (API limit)
         messages = _sanitize_messages(messages)
 
-        # Truncate large tool results in OLD messages only (preserve recent ones)
-        _MAX_CHARS = 3000
-        _HEAD = 1800
-        _TAIL = 1000
-        _RECENT = 4  # never truncate the last N messages
-        cutoff = len(messages) - _RECENT
-        for i, msg in enumerate(messages):
-            if i >= cutoff:
-                break
-            if isinstance(msg, ToolMessage) and isinstance(msg.content, str):
-                if len(msg.content) > _MAX_CHARS:
-                    head = msg.content[:_HEAD]
-                    tail = msg.content[-_TAIL:]
-                    skipped = len(msg.content) - _HEAD - _TAIL
-                    messages[i] = ToolMessage(
-                        content=f"{head}\n\n... [{skipped} chars omitted] ...\n\n{tail}",
-                        tool_call_id=msg.tool_call_id,
-                        name=getattr(msg, "name", None),
-                    )
+        # Truncate large tool results in OLD messages only (preserve recent ones).
+        # Keep the original message id so a later checkpoint write stays stable.
+        _truncate_old_tool_messages(
+            messages,
+            max_chars=3000,
+            head=1800,
+            tail=1000,
+            recent=4,
+        )
 
         # --- Final safety: sync additional_kwargs and drop orphaned ToolMessages ---
         for msg in messages:
@@ -496,7 +675,8 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
         if hasattr(response, "content") and response.content:
             _extract_findings_from_response(response.content)
 
-        return {"messages": [response]}
+        repairs = _checkpoint_message_repairs(original_messages, messages)
+        return {"messages": repairs + [response]}
 
     def should_continue(state: AgentState):
         last = state["messages"][-1]

@@ -20,6 +20,7 @@ The graph implements the Think → Act → Observe → Re-plan loop:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -28,6 +29,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import urlsplit
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -97,15 +99,26 @@ _DURABLE_STATE_TOOL_HISTORY_LIMIT = 6
 _DURABLE_STATE_REGISTRY_LIMIT = 6
 _DURABLE_STATE_SCRATCHPAD_LIMIT = 8
 _DURABLE_STATE_FINDING_LIMIT = 3
+_DURABLE_STATE_CACHE: dict[str, tuple[str, str]] = {}
+_STATE_RECORD_CAP = 200
+_GRAPH_BUILD_TIMEOUT_SEC = 1800
+_CRITICAL_SEVERITIES = {"critical", "high"}
+_CRITICAL_PATCH_STATUSES = {"failed", "user_rejected", "retrying"}
 
 # The active thread_id, set by build_graph / the CLI before each run
 _active_thread_id: str = "__default__"
+_prompt_cache_project_id: str = ""
 
 
 def set_active_thread(thread_id: str) -> None:
     """Set the active thread/session id for loop tracking."""
     global _active_thread_id
     _active_thread_id = thread_id
+    try:
+        from apk_agent.agent.execution_context import note_execution_thread
+        note_execution_thread(thread_id)
+    except Exception:
+        logger.debug("execution context thread alias failed", exc_info=True)
 
 
 def _get_tool_tracker() -> dict[str, int]:
@@ -211,6 +224,208 @@ def _select_patch_registry_entries(registry: list[dict[str, Any]]) -> list[dict[
 
     selected.reverse()
     return selected
+
+
+def _record_is_critical(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("critical") is True:
+        return True
+    severity = str(item.get("severity") or "").strip().lower()
+    if severity in _CRITICAL_SEVERITIES:
+        return True
+    status = str(item.get("status") or "").strip().lower()
+    return status in _CRITICAL_PATCH_STATUSES
+
+
+def _cap_state_records(items: list | None) -> list:
+    """Keep the newest records plus older critical ones."""
+    records = list(items or [])
+    if len(records) <= _STATE_RECORD_CAP:
+        return records
+    newest = records[-_STATE_RECORD_CAP:]
+    kept = {id(item) for item in newest}
+    older = [
+        item for item in records[:-_STATE_RECORD_CAP]
+        if _record_is_critical(item) and id(item) not in kept
+    ]
+    return older + newest
+
+
+def _durable_state_cache_key(state: dict, registry: list, tool_msg_count: int) -> str:
+    payload = {
+        "tool_history": state.get("tool_history") or [],
+        "execution_plan": state.get("execution_plan") or {},
+        "task_plan": state.get("task_plan") or [],
+        "plan_journal": state.get("plan_journal") or [],
+        "active_task_path": state.get("active_task_path") or [],
+        "plan_revision": state.get("plan_revision", 0),
+        "plan_mode": state.get("plan_mode", ""),
+        "last_replan_reason": state.get("last_replan_reason", ""),
+        "findings": state.get("findings") or [],
+        "patch_results": state.get("patch_results") or [],
+        "registry": registry,
+        "scratchpad": state.get("scratchpad") or {},
+        "graph_ready": bool(state.get("graph_ready", False)),
+        "target_packages": state.get("target_packages") or [],
+        "excluded_packages": state.get("excluded_packages") or [],
+        "planning_started": bool(state.get("planning_started", False)),
+        "analysis_complete_for_patching": bool(state.get("analysis_complete_for_patching", False)),
+        "patch_plan_ready": bool(state.get("patch_plan_ready", False)),
+        "prebuild_validation_ready": bool(state.get("prebuild_validation_ready", False)),
+        "runtime_validation_ready": bool(state.get("runtime_validation_ready", False)),
+        "tool_msg_count": int(tool_msg_count),
+    }
+    try:
+        return json.dumps(payload, sort_keys=True, default=str)
+    except TypeError:
+        return json.dumps({"fallback": time.time()})
+
+
+def _place_durable_state(messages: list, content: str) -> None:
+    """Put durable state just before a trailing human message, otherwise at the end."""
+    durable = HumanMessage(content=content)
+    if messages and isinstance(messages[-1], HumanMessage):
+        messages.insert(len(messages) - 1, durable)
+    else:
+        messages.append(durable)
+
+
+def _remember_durable_state(key: str, content: str) -> None:
+    _DURABLE_STATE_CACHE[_active_thread_id] = (key, content)
+
+
+def _cached_durable_state(key: str) -> str | None:
+    cached = _DURABLE_STATE_CACHE.get(_active_thread_id)
+    if cached and cached[0] == key:
+        return cached[1]
+    return None
+
+
+def _ai_with_tool_calls(message: AIMessage, calls: list, *, keep_id: bool) -> AIMessage:
+    """Copy an AIMessage, keeping only the supplied tool calls."""
+    keep_ids = {str(tc.get("id") or "") for tc in calls if tc.get("id")}
+    content = message.content
+    if isinstance(content, list):
+        filtered = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in {"tool_use", "tool_call"}:
+                if str(block.get("id") or "") not in keep_ids:
+                    continue
+            filtered.append(copy.deepcopy(block))
+        content = filtered
+    elif content is not None:
+        content = copy.deepcopy(content)
+    invalid = []
+    for tc in list(getattr(message, "invalid_tool_calls", None) or []):
+        if str(tc.get("id") or "") in keep_ids:
+            invalid.append(copy.deepcopy(tc))
+    additional = dict(message.additional_kwargs or {})
+    raw = additional.get("tool_calls")
+    if isinstance(raw, list):
+        additional["tool_calls"] = [
+            copy.deepcopy(tc) for tc in raw
+            if isinstance(tc, dict) and str(tc.get("id") or "") in keep_ids
+        ]
+        if not additional["tool_calls"]:
+            additional.pop("tool_calls", None)
+    elif not calls:
+        additional.pop("tool_calls", None)
+    kwargs: dict[str, Any] = {
+        "content": content if content is not None else "",
+        "tool_calls": copy.deepcopy(list(calls)),
+        "invalid_tool_calls": invalid,
+        "additional_kwargs": additional,
+        "response_metadata": dict(getattr(message, "response_metadata", None) or {}),
+    }
+    if keep_id and getattr(message, "id", None):
+        kwargs["id"] = message.id
+    usage = getattr(message, "usage_metadata", None)
+    if usage is not None:
+        kwargs["usage_metadata"] = usage
+    return AIMessage(**kwargs)
+
+
+def _loop_guard_messages(response: AIMessage) -> list:
+    """Resolve repeated tool calls without leaving an orphan tool_call.
+
+    Calls that are still allowed stay on an AIMessage that is last, so the
+    graph routes to tools. Blocked calls get a synthetic tool result and are
+    removed from that message.
+    """
+    if not isinstance(response, AIMessage) or not response.tool_calls:
+        return [response]
+    loop_warning = _check_tool_loops(response.tool_calls)
+    if not loop_warning:
+        return [response]
+
+    logger.warning("Loop detected: %s", loop_warning[:200])
+    tracker = _get_tool_tracker()
+    kept: list = []
+    blocked: list = []
+    for tc in response.tool_calls:
+        args_hash = _hash_tool_args(tc.get("args", {}))
+        key = f"{tc.get('name', '')}:{args_hash}"
+        name = tc.get("name", "")
+        if name in _NEVER_BLOCK_TOOLS or tracker.get(key, 0) < _LOOP_BLOCK_THRESHOLD:
+            kept.append(tc)
+        else:
+            blocked.append(tc)
+
+    if not blocked:
+        return [
+            HumanMessage(content=f"[SYSTEM — LOOP DETECTOR]\n{loop_warning}"),
+            response,
+        ]
+
+    synthetics = [
+        ToolMessage(
+            content=loop_warning,
+            tool_call_id=str(tc.get("id") or ""),
+            name=tc.get("name") or "unknown_tool",
+        )
+        for tc in blocked
+    ]
+    if kept:
+        blocked_message = _ai_with_tool_calls(response, blocked, keep_id=False)
+        kept_message = _ai_with_tool_calls(response, kept, keep_id=True)
+        return [blocked_message, *synthetics, kept_message]
+
+    blocked_message = _ai_with_tool_calls(response, blocked, keep_id=False)
+    cleared = _ai_with_tool_calls(response, [], keep_id=True)
+    note = HumanMessage(
+        content=(
+            f"[SYSTEM — LOOP DETECTOR]\n{loop_warning}\n"
+            "All your requested tool calls were blocked because they are duplicates. "
+            "You MUST choose a different strategy now."
+        )
+    )
+    return [blocked_message, *synthetics, cleared, note]
+
+
+def _provider_is_openai(config: AppConfig | None) -> bool:
+    base = str(getattr(config, "api_base_url", "") or "")
+    host = urlsplit(base).netloc.lower().split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host == "api.openai.com"
+
+
+def _prompt_cache_model_kwargs() -> dict[str, str] | None:
+    if not _provider_is_openai(_llm_config):
+        return None
+    project_id = str(_prompt_cache_project_id or "").strip()
+    if not project_id:
+        return None
+    return {"prompt_cache_key": project_id}
+
+
+def _bound_tool_schema_tokens() -> int:
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from apk_agent.compactor import count_tokens
+
+    schemas = [convert_to_openai_tool(tool) for tool in ALL_TOOLS]
+    return count_tokens(json.dumps(schemas, sort_keys=True, default=str))
 
 
 def get_session_cancel_event() -> threading.Event:
@@ -366,6 +581,9 @@ def _invoke_model(messages: list, budget: int) -> AIMessage:
     cfg = _llm_config
     streaming = True if cfg is None else bool(getattr(cfg, "llm_streaming", True))
     runnable = _bind_output_budget(_llm_with_tools, budget)
+    cache_kwargs = _prompt_cache_model_kwargs()
+    if cache_kwargs and getattr(runnable, "bind", None):
+        runnable = runnable.bind(model_kwargs=cache_kwargs)
     raw_llm = _raw_llm if _raw_llm is not None else _llm_with_tools
     _report_model_phase("waiting for first token")
     if streaming and callable(getattr(runnable, "stream", None)):
@@ -458,85 +676,8 @@ def _retry_limit() -> int:
 # ---------------------------------------------------------------------------
 
 
-def agent_node(state: AgentState) -> dict:
-    """LLM reasoning node — decides next action (tool call or final answer).
-
-    Also checks for auto-compact: if the conversation exceeds the token
-    threshold, it compacts old messages into a summary before calling the LLM.
-    """
-    from apk_agent.agent.graph import _compactor  # noqa: lazy ref
-    from apk_agent.agent.orchestrator import _sanitize_messages
-    from langchain_core.messages import RemoveMessage
-
-    messages = list(state["messages"])
-    # Track which message IDs existed before compaction so we can persist
-    # the compaction by emitting RemoveMessage entries for the old ones.
-    _pre_compact_ids: list[str] = []
-    _compact_summary_msgs: list[BaseMessage] = []
-
-    # ── User feedback → patch registry updates ─────────────────────
-    # Scan the latest user message for patch-failure keywords and update
-    # the registry accordingly.  This lets the agent learn from user
-    # feedback even after compaction.
-    registry = list(state.get("patch_registry") or [])
-    _registry_dirty = False
-    if registry:
-        # Find the latest HumanMessage (the one the user just sent)
-        _latest_human = None
-        for _m in reversed(messages):
-            if isinstance(_m, HumanMessage):
-                _latest_human = _m
-                break
-        if _latest_human:
-            _htxt = (str(_latest_human.content) or "").lower()
-            _REJECT_KW = (
-                "didn't work", "لم تنجح", "لم تعمل", "ما زال", "لا يزال",
-                "still ", "not working", "failed", "doesn't work",
-                "patch failed", "ads still", "لا تزال", "ما نجح",
-                "redo", "re-do", "try again", "أعد", "جرب مرة",
-                "broken", "crash", "لم ينجح", "not fixed", "ما اشتغل",
-            )
-            if any(kw in _htxt for kw in _REJECT_KW):
-                # Mark the most recent 'applied' patches as user_rejected
-                for _entry in reversed(registry):
-                    if _entry.get("status") == "applied":
-                        _entry["status"] = "user_rejected"
-                        _entry["user_feedback"] = str(_latest_human.content)[:200]
-                        _registry_dirty = True
-                        break  # Only reject the latest one per message
-
-    # Inject system prompt if not already present
-    if not messages or not isinstance(messages[0], SystemMessage):
-        messages.insert(0, SystemMessage(content=SYSTEM_PROMPT))
-
-    _total_tool_msgs_so_far = sum(1 for m in state["messages"] if isinstance(m, ToolMessage))
-    if _total_tool_msgs_so_far == 0:
-        messages.insert(
-            1,
-            HumanMessage(
-                content=(
-                    "[DYNAMIC TOOL CATALOG]\n"
-                    "Additional strategic tools available beyond the base static reference:\n"
-                    "- Entry/recovery: find_entry_points, map_hierarchy, analyze_shared_prefs, extract_native_strings, scan_assets_secrets\n"
-                    "- Native RE core: analyze_native_re_core, plan_native_patch_targets for ELF/JNI/import/export/function-anchor recovery\n"
-                    "- Validation: validate_patch, diff_patched_file, validate_patch_pipeline, generate_runtime_validation_plan\n"
-                    "- Architecture recovery: map_semantic_architecture, recover_hidden_state_model, profile_guard_and_revalidation_surface, find_enforcement_surfaces, semantic_method_slice\n"
-                    "- Source-of-truth inference: build_source_of_truth_pack, summarize_source_of_truth, query_source_of_truth for probabilistic authority labels, patch-target advisories, authority propagation routes, and lifecycle windows\n"
-                    "- Flutter/Dart AOT: analyze_dart_aot, build_dart_aot_index, locate_dart_aot_candidates for libapp.so anchor recovery before bounded native patching\n"
-                    "- Routing: route_reverse_engineering_workflow to classify the current app into java/native/flutter/unity/react-native/dynamic-loader workflows before diving in\n"
-                    "- Task planning: update_task_plan, update_execution_plan, edit_task_plan, mark_task_done, set_active_plan_task, record_plan_outcome, get_execution_plan_status to keep an adaptive task tree and update it as work progresses\n"
-                    "- Runtime/response control: patch_api_response_flow, inject_runtime_override_layer, plan_runtime_menu_workflow, draft_runtime_menu_from_hooks, inject_runtime_menu_scaffold, configure_runtime_menu_manifest\n"
-                    "- Runtime menu workflow: plan_runtime_menu_workflow -> draft_runtime_menu_from_hooks -> inject_runtime_menu_scaffold -> configure_runtime_menu_manifest (overlay only)\n"
-                    "- Working memory: update_scratchpad (save any free-form hypothesis, suspicious class, state field, or server-overwrite note for later turns)\n"
-                    "- Text/resource/binary patching: apply_text_patch, preview_text_patch, patch_binary_hex, find_resource_colors, find_resource_styles, replace_resource_colors, list_resource_drawables\n"
-                    "- Clone/install identity: rename_package_identity\n"
-                    "- Advanced scanning/memory: unified_scan, analyze_data_flow, run_taint_analysis, find_hardcoded_crypto, generate_bypass_plans, save_evidence, load_evidence, search_evidence, get_evidence_summary\n"
-                    "- Large outputs are lossless: if a tool returns tool_output_spilled/output_file, inspect the FULL saved payload with read_file(output_file, ...) or search_in_code in outputs/tool_payloads instead of relying on the preview."
-                )
-            ),
-        )
-
-    # Inject durable findings summary as a reminder (survives compaction)
+def _compose_durable_state(state: dict, registry: list, tool_msg_count: int) -> str:
+    """Build the durable-state reminder. The wording stays the same."""
     findings = state.get("findings") or []
     patches = state.get("patch_results") or []
     graph_ready = state.get("graph_ready", False)
@@ -673,11 +814,7 @@ def agent_node(state: AgentState) -> dict:
 
     if summary_parts:
         state_msg = _clip_durable_state_lines(summary_parts)
-        # Insert after system prompt
-        insert_idx = 1 if isinstance(messages[0], SystemMessage) else 0
-
-        # Count total tool calls so far (rough proxy for analysis depth)
-        _total_tool_msgs = sum(1 for m in state["messages"] if isinstance(m, ToolMessage))
+        _total_tool_msgs = tool_msg_count
         _total_patches = len(patches)
 
         # Build a depth-enforcement reminder based on current state
@@ -697,9 +834,114 @@ def agent_node(state: AgentState) -> dict:
                 "Use verify_bypass_completeness() BEFORE building."
             ).format(tc=_total_tool_msgs)
 
-        messages.insert(insert_idx, HumanMessage(
-            content=f"[DURABLE STATE — graph, scope, findings, patches & memory]\n{state_msg}\n\n{depth_reminder}"
-        ))
+        return (
+            "[DURABLE STATE — graph, scope, findings, patches & memory]\n"
+            f"{state_msg}\n\n{depth_reminder}"
+        )
+    return ""
+
+
+
+def agent_node(state: AgentState) -> dict:
+    """LLM reasoning node — decides next action (tool call or final answer).
+
+    Also checks for auto-compact: if the conversation exceeds the token
+    threshold, it compacts old messages into a summary before calling the LLM.
+    """
+    from apk_agent.agent.graph import _compactor  # noqa: lazy ref
+    from apk_agent.agent.orchestrator import (
+        _checkpoint_message_repairs,
+        _sanitize_messages,
+        _truncate_old_tool_messages,
+    )
+    from langchain_core.messages import RemoveMessage
+
+    global _prompt_cache_project_id
+    project_id = str(state.get("project_id") or _prompt_cache_project_id or "").strip()
+    if project_id:
+        _prompt_cache_project_id = project_id
+
+    original_messages = list(state["messages"])
+    messages = list(original_messages)
+    # Track which message IDs existed before compaction so we can persist
+    # the compaction by emitting RemoveMessage entries for the old ones.
+    _pre_compact_ids: list[str] = []
+    _compact_summary_msgs: list[BaseMessage] = []
+
+    # ── User feedback → patch registry updates ─────────────────────
+    # Scan the latest user message for patch-failure keywords and update
+    # the registry accordingly.  This lets the agent learn from user
+    # feedback even after compaction.
+    registry = list(state.get("patch_registry") or [])
+    _registry_dirty = False
+    if registry:
+        # Find the latest HumanMessage (the one the user just sent)
+        _latest_human = None
+        for _m in reversed(messages):
+            if isinstance(_m, HumanMessage):
+                _latest_human = _m
+                break
+        if _latest_human:
+            _htxt = (str(_latest_human.content) or "").lower()
+            _REJECT_KW = (
+                "didn't work", "لم تنجح", "لم تعمل", "ما زال", "لا يزال",
+                "still ", "not working", "failed", "doesn't work",
+                "patch failed", "ads still", "لا تزال", "ما نجح",
+                "redo", "re-do", "try again", "أعد", "جرب مرة",
+                "broken", "crash", "لم ينجح", "not fixed", "ما اشتغل",
+            )
+            if any(kw in _htxt for kw in _REJECT_KW):
+                # Mark the most recent 'applied' patches as user_rejected
+                for _entry in reversed(registry):
+                    if _entry.get("status") == "applied":
+                        _entry["status"] = "user_rejected"
+                        _entry["user_feedback"] = str(_latest_human.content)[:200]
+                        _registry_dirty = True
+                        break  # Only reject the latest one per message
+
+    # Inject system prompt if not already present
+    if not messages or not isinstance(messages[0], SystemMessage):
+        messages.insert(0, SystemMessage(content=SYSTEM_PROMPT))
+
+    _total_tool_msgs_so_far = sum(1 for m in state["messages"] if isinstance(m, ToolMessage))
+    if _total_tool_msgs_so_far == 0:
+        messages.insert(
+            1,
+            HumanMessage(
+                content=(
+                    "[DYNAMIC TOOL CATALOG]\n"
+                    "Additional strategic tools available beyond the base static reference:\n"
+                    "- Entry/recovery: find_entry_points, map_hierarchy, analyze_shared_prefs, extract_native_strings, scan_assets_secrets\n"
+                    "- Native RE core: analyze_native_re_core, plan_native_patch_targets for ELF/JNI/import/export/function-anchor recovery\n"
+                    "- Validation: validate_patch, diff_patched_file, validate_patch_pipeline, generate_runtime_validation_plan\n"
+                    "- Architecture recovery: map_semantic_architecture, recover_hidden_state_model, profile_guard_and_revalidation_surface, find_enforcement_surfaces, semantic_method_slice\n"
+                    "- Source-of-truth inference: build_source_of_truth_pack, summarize_source_of_truth, query_source_of_truth for probabilistic authority labels, patch-target advisories, authority propagation routes, and lifecycle windows\n"
+                    "- Flutter/Dart AOT: analyze_dart_aot, build_dart_aot_index, locate_dart_aot_candidates for libapp.so anchor recovery before bounded native patching\n"
+                    "- Routing: route_reverse_engineering_workflow to classify the current app into java/native/flutter/unity/react-native/dynamic-loader workflows before diving in\n"
+                    "- Task planning: update_task_plan, update_execution_plan, edit_task_plan, mark_task_done, set_active_plan_task, record_plan_outcome, get_execution_plan_status to keep an adaptive task tree and update it as work progresses\n"
+                    "- Runtime/response control: patch_api_response_flow, inject_runtime_override_layer, plan_runtime_menu_workflow, draft_runtime_menu_from_hooks, inject_runtime_menu_scaffold, configure_runtime_menu_manifest\n"
+                    "- Runtime menu workflow: plan_runtime_menu_workflow -> draft_runtime_menu_from_hooks -> inject_runtime_menu_scaffold -> configure_runtime_menu_manifest (overlay only)\n"
+                    "- Working memory: update_scratchpad (save any free-form hypothesis, suspicious class, state field, or server-overwrite note for later turns)\n"
+                    "- Text/resource/binary patching: apply_text_patch, preview_text_patch, patch_binary_hex, find_resource_colors, find_resource_styles, replace_resource_colors, list_resource_drawables\n"
+                    "- Clone/install identity: rename_package_identity\n"
+                    "- Advanced scanning/memory: unified_scan, analyze_data_flow, run_taint_analysis, find_hardcoded_crypto, generate_bypass_plans, save_evidence, load_evidence, search_evidence, get_evidence_summary\n"
+                    "- Large outputs are lossless: if a tool returns tool_output_spilled/output_file, inspect the FULL saved payload with read_file(output_file, ...) or search_in_code in outputs/tool_payloads instead of relying on the preview."
+                )
+            ),
+        )
+
+    # Inject durable findings summary as a reminder (survives compaction).
+    # The text is cached until tool history, the plan, or other rendered state changes,
+    # and it is placed just before a trailing human message (or at the end).
+    _durable_tool_count = sum(1 for m in state["messages"] if isinstance(m, ToolMessage))
+    _durable_key = _durable_state_cache_key(state, registry, _durable_tool_count)
+    _durable_content = _cached_durable_state(_durable_key)
+    if _durable_content is None:
+        _durable_content = _compose_durable_state(state, registry, _durable_tool_count)
+        if _durable_content:
+            _remember_durable_state(_durable_key, _durable_content)
+    if _durable_content:
+        _place_durable_state(messages, _durable_content)
 
     # --- Auto-compact check ---
     if _compactor is not None and _compactor.should_compact(messages):
@@ -757,26 +999,15 @@ def agent_node(state: AgentState) -> dict:
     # Sanitize: prevent content block arrays > 5 elements (API proxy limit)
     messages = _sanitize_messages(messages)
 
-    # Truncate large tool results in OLD messages only (preserve recent ones)
-    # Keep head + tail so we don't lose summary headers or final findings
-    _MAX_CHARS = 4500
-    _HEAD = 3000
-    _TAIL = 1200
-    _RECENT = 10  # never truncate the last N messages (covers current tool batch)
-    cutoff = len(messages) - _RECENT
-    for i, msg in enumerate(messages):
-        if i >= cutoff:
-            break
-        if isinstance(msg, ToolMessage) and isinstance(msg.content, str):
-            if len(msg.content) > _MAX_CHARS:
-                head = msg.content[:_HEAD]
-                tail = msg.content[-_TAIL:]
-                skipped = len(msg.content) - _HEAD - _TAIL
-                messages[i] = ToolMessage(
-                    content=f"{head}\n\n... [{skipped} chars omitted] ...\n\n{tail}",
-                    tool_call_id=msg.tool_call_id,
-                    name=getattr(msg, "name", None) or "unknown_tool",
-                )
+    # Truncate large tool results in OLD messages only (preserve recent ones).
+    # Keep the message id so the truncated bytes can be stored once.
+    _truncate_old_tool_messages(
+        messages,
+        max_chars=4500,
+        head=3000,
+        tail=1200,
+        recent=10,
+    )
 
     # --- Final safety: ensure no orphaned tool_call_ids remain ---
     # Build set of all valid tool_call ids from AIMessages (check BOTH
@@ -902,35 +1133,12 @@ def agent_node(state: AgentState) -> dict:
         response = _model_failure_message(last_error or RuntimeError("unknown error"))
 
     # --- Tool call loop detection ---
-    # Check if the LLM is repeating the same tools with same args
-    result_messages = [response]
-    if isinstance(response, AIMessage) and response.tool_calls:
-        loop_warning = _check_tool_loops(response.tool_calls)
-        if loop_warning:
-            logger.warning("Loop detected: %s", loop_warning[:200])
-            # Inject a warning BEFORE the tool calls so the agent sees it next turn
-            result_messages.append(HumanMessage(
-                content=f"[SYSTEM — LOOP DETECTOR]\n{loop_warning}"
-            ))
-            # If any tool is at block threshold, strip those tool_calls entirely
-            tracker = _get_tool_tracker()
-            filtered_calls = []
-            for tc in response.tool_calls:
-                args_hash = _hash_tool_args(tc.get("args", {}))
-                key = f"{tc.get('name', '')}:{args_hash}"
-                tc_name = tc.get('name', '')
-                if tc_name in _NEVER_BLOCK_TOOLS or tracker.get(key, 0) < _LOOP_BLOCK_THRESHOLD:
-                    filtered_calls.append(tc)
-            if not filtered_calls:
-                # All calls blocked — strip tool_calls, force agent to rethink
-                response.tool_calls = []
-                result_messages = [response, HumanMessage(
-                    content=f"[SYSTEM — LOOP DETECTOR]\n{loop_warning}\n"
-                    "All your requested tool calls were blocked because they are duplicates. "
-                    "You MUST choose a different strategy now."
-                )]
-            else:
-                response.tool_calls = filtered_calls
+    # Blocked calls get synthetic tool results. Allowed calls stay on the last
+    # AIMessage so the graph still routes to tools.
+    if isinstance(response, AIMessage):
+        result_messages = _loop_guard_messages(response)
+    else:
+        result_messages = [response]
 
     # Persist compaction: prepend removals + compact summary before result.
     # Without this, the checkpoint keeps the full uncompacted history and
@@ -949,9 +1157,20 @@ def agent_node(state: AgentState) -> dict:
             # Order: removals first, then compact summary msgs, then LLM response
             result_messages = removals + _compact_summary_msgs + result_messages
 
+    repairs = _checkpoint_message_repairs(original_messages, messages)
+    if repairs:
+        removal_count = 0
+        while removal_count < len(result_messages) and isinstance(result_messages[removal_count], RemoveMessage):
+            removal_count += 1
+        result_messages = (
+            result_messages[:removal_count]
+            + repairs
+            + result_messages[removal_count:]
+        )
+
     result = {"messages": result_messages}
     if _registry_dirty:
-        result["patch_registry"] = registry
+        result["patch_registry"] = _cap_state_records(registry)
     return result
 
 
@@ -1257,6 +1476,52 @@ def _build_execution_advisory_message(state: AgentState) -> HumanMessage | None:
     )
 
 
+def _review_tool_content(kind: str, tool_call: dict) -> str:
+    name = tool_call.get("name") or "tool"
+    if kind == "empty":
+        return json.dumps({
+            "success": False,
+            "error": "patch_plan_json was empty. You MUST provide the full JSON with target_file, description, and steps[].",
+            "recovery_hint": "Build the complete JSON patch plan, then call apply_smali_patch again.",
+        })
+    if kind == "skip":
+        if name == "apply_smali_patch":
+            return "⏭️ Patch skipped by user."
+        return f"⏭️ {name} skipped by user."
+    if name == "apply_smali_patch":
+        return "⏸️ Patch paused for user modification."
+    return f"⏸️ {name} cancelled because the user asked to modify the plan."
+
+
+def _human_review_resolution(
+    last_msg: AIMessage,
+    run_calls: list,
+    cancelled: list,
+    *,
+    kind: str,
+    feedback: str,
+    note: str | None = None,
+) -> dict:
+    """Replace the reviewed AIMessage with the calls that will actually run."""
+    messages: list = []
+    if cancelled:
+        messages.append(_ai_with_tool_calls(last_msg, cancelled, keep_id=False))
+        for tool_call in cancelled:
+            messages.append(ToolMessage(
+                content=_review_tool_content(kind, tool_call),
+                tool_call_id=str(tool_call.get("id") or ""),
+                name=tool_call.get("name") or "unknown_tool",
+            ))
+    messages.append(_ai_with_tool_calls(last_msg, run_calls, keep_id=True))
+    if note:
+        messages.append(HumanMessage(content=note))
+    if run_calls and feedback == "rejected":
+        feedback = "approved"
+    if not run_calls and feedback == "approved":
+        feedback = "rejected"
+    return {"messages": messages, "human_feedback": feedback}
+
+
 def human_review_node(state: AgentState) -> dict:
     """HITL node — interrupts execution to ask user for confirmation.
 
@@ -1295,23 +1560,17 @@ def human_review_node(state: AgentState) -> dict:
         else:
             other_tool_calls.append(tc)
 
-    # Auto-reject if patch_plan_json is empty — don't waste human's time
+    # Auto-reject empty patch plans. Other tool calls in the same message still run.
     if has_empty_patch and not patch_summaries:
-        reject_msgs = []
-        for tc in last_msg.tool_calls:
-            if tc["name"] == "apply_smali_patch":
-                reject_msgs.append(
-                    ToolMessage(
-                        content=json.dumps({
-                            "success": False,
-                            "error": "patch_plan_json was empty. You MUST provide the full JSON with target_file, description, and steps[].",
-                            "recovery_hint": "Build the complete JSON patch plan, then call apply_smali_patch again.",
-                        }),
-                        tool_call_id=tc["id"],
-                        name="apply_smali_patch",
-                    )
-                )
-        return {"messages": reject_msgs, "human_feedback": "rejected"}
+        cancelled = [tc for tc in last_msg.tool_calls if tc["name"] == "apply_smali_patch"]
+        run_calls = [tc for tc in last_msg.tool_calls if tc["name"] != "apply_smali_patch"]
+        return _human_review_resolution(
+            last_msg,
+            run_calls,
+            cancelled,
+            kind="empty",
+            feedback="approved" if run_calls else "rejected",
+        )
 
     # Auto mode: approve immediately without interrupt — saves API requests
     if getattr(_td, '_auto_mode', False):
@@ -1345,60 +1604,59 @@ def human_review_node(state: AgentState) -> dict:
         return {"messages": [], "human_feedback": "approved"}
 
     elif response_lower in ("no", "n", "skip"):
-        # User rejected → create fake tool responses saying "skipped by user"
-        rejection_messages = []
-        passthrough_calls = []
-        for tc in last_msg.tool_calls:
-            if tc["name"] == "apply_smali_patch":
-                rejection_messages.append(
-                    ToolMessage(
-                        content="⏭️ Patch skipped by user.",
-                        tool_call_id=tc["id"],
-                        name="apply_smali_patch",
-                    )
-                )
-            else:
-                passthrough_calls.append(tc)
-        if passthrough_calls:
-            last_msg.tool_calls = passthrough_calls
-            ak_tcs = last_msg.additional_kwargs.get("tool_calls")
-            if ak_tcs is not None:
-                passthrough_ids = {tc.get("id") for tc in passthrough_calls}
+        cancelled = [tc for tc in (last_msg.tool_calls or []) if tc.get("name") == "apply_smali_patch"]
+        run_calls = [tc for tc in (last_msg.tool_calls or []) if tc.get("name") != "apply_smali_patch"]
+        if run_calls and cancelled:
+            # Non-patch calls still run. Update this message in place so the
+            # tool node sees only those calls, and record a result per skip.
+            last_msg.tool_calls = run_calls
+            raw_calls = last_msg.additional_kwargs.get("tool_calls")
+            if raw_calls is not None:
+                keep_ids = {tc.get("id") for tc in run_calls}
                 last_msg.additional_kwargs["tool_calls"] = [
-                    tc for tc in ak_tcs if tc.get("id") in passthrough_ids
+                    tc for tc in raw_calls if tc.get("id") in keep_ids
                 ]
-            return {"messages": rejection_messages, "human_feedback": "approved"}
-        # Also add a human message explaining
-        rejection_messages.append(
-            HumanMessage(content=f"User chose to skip the proposed patches. Reason: {human_response}")
+            return {
+                "messages": [
+                    ToolMessage(
+                        content=_review_tool_content("skip", tc),
+                        tool_call_id=str(tc.get("id") or ""),
+                        name=tc.get("name") or "apply_smali_patch",
+                    )
+                    for tc in cancelled
+                ],
+                "human_feedback": "approved",
+            }
+        if not cancelled:
+            cancelled = list(last_msg.tool_calls or [])
+            run_calls = []
+        note = None if run_calls else f"User chose to skip the proposed patches. Reason: {human_response}"
+        return _human_review_resolution(
+            last_msg,
+            run_calls,
+            cancelled,
+            kind="skip",
+            feedback="approved" if run_calls else "rejected",
+            note=note,
         )
-        return {"messages": rejection_messages, "human_feedback": "rejected"}
 
     else:
-        # User wants to modify → add their instructions as a human message
-        modify_messages = []
-        # Cancel the pending tool calls
-        for tc in last_msg.tool_calls:
-            if tc["name"] == "apply_smali_patch":
-                modify_messages.append(
-                    ToolMessage(
-                        content="⏸️ Patch paused for user modification.",
-                        tool_call_id=tc["id"],
-                        name="apply_smali_patch",
-                    )
-                )
-        modify_messages.append(
-            HumanMessage(
-                content=f"I want to modify the patch plan. Here are my instructions: {human_response}"
-            )
+        return _human_review_resolution(
+            last_msg,
+            [],
+            list(last_msg.tool_calls or []),
+            kind="modify",
+            feedback="modify",
+            note=f"I want to modify the patch plan. Here are my instructions: {human_response}",
         )
-        return {"messages": modify_messages, "human_feedback": "modify"}
 
 
 def human_review_router(state: AgentState) -> Literal["tools", "agent"]:
-    """Route after human review: if approved go to tools, else back to agent."""
-    feedback = state.get("human_feedback", "")
-    if feedback == "approved":
+    """Route to tools only when the reviewed message still has calls to run."""
+    for message in reversed(state.get("messages") or []):
+        if isinstance(message, AIMessage):
+            return "tools" if message.tool_calls else "agent"
+    if state.get("human_feedback") == "approved":
         return "tools"
     return "agent"
 
@@ -1697,15 +1955,18 @@ def _auto_build_graph_and_index(progress_task_id: str | None = None):
             )
             return idx
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        pool = ThreadPoolExecutor(max_workers=2)
+        graph_future = None
+        index_future = None
+        try:
             graph_future = pool.submit(_build_graph)
             index_future = pool.submit(_build_index)
 
-            G = graph_future.result()
+            G = graph_future.result(timeout=_GRAPH_BUILD_TIMEOUT_SEC)
             set_runtime_slot("code_graph", G)
             logger.info(f"Code graph built: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
 
-            idx = index_future.result()
+            idx = index_future.result(timeout=_GRAPH_BUILD_TIMEOUT_SEC)
             set_runtime_slot("code_index", idx)
             logger.info(f"Code index built: {idx['stats']['total_classes']} classes, {idx['stats']['total_methods']} methods")
             if progress_task_id:
@@ -1714,6 +1975,8 @@ def _auto_build_graph_and_index(progress_task_id: str | None = None):
                     progress_pct=85,
                     detail="Graph 100% | Index 100% | Graph and index build complete",
                 )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     except ImportError as e:
         logger.error(f"CRITICAL: Skipping graph build (missing dependency): {e}")
@@ -2213,18 +2476,18 @@ def tools_postprocess(state: AgentState) -> dict:
                     logger.error(f"Auto graph/index build FAILED: {e}")
                     updates["graph_ready"] = False
 
-        if new_findings:
+        if new_findings or len(state.get("findings") or []) > _STATE_RECORD_CAP:
             existing = list(state.get("findings") or [])
             existing.extend(new_findings)
-            updates["findings"] = existing
-        if new_patches:
+            updates["findings"] = _cap_state_records(existing)
+        if new_patches or len(state.get("patch_results") or []) > _STATE_RECORD_CAP:
             existing = list(state.get("patch_results") or [])
             existing.extend(new_patches)
-            updates["patch_results"] = existing
-        if new_registry_entries:
+            updates["patch_results"] = _cap_state_records(existing)
+        if new_registry_entries or len(state.get("patch_registry") or []) > _STATE_RECORD_CAP:
             existing = list(state.get("patch_registry") or [])
             existing.extend(new_registry_entries)
-            updates["patch_registry"] = existing
+            updates["patch_registry"] = _cap_state_records(existing)
         if new_tool_history:
             existing = list(state.get("tool_history") or [])
             existing.extend(reversed(new_tool_history))
@@ -2306,17 +2569,19 @@ def build_graph(config: AppConfig, project: Project, checkpointer=None):
 
     Returns (compiled_graph, checkpointer).
     """
-    global _llm_with_tools, _raw_llm, _compactor, _llm_config
+    global _llm_with_tools, _raw_llm, _compactor, _llm_config, _prompt_cache_project_id
 
     # Reset loop detector for fresh session
     thread_id = project.id or "__default__"
-    set_active_thread(thread_id)
     # Clear trackers for this specific thread
     _session_tool_trackers.pop(thread_id, None)
     _session_nudge_counts.pop(thread_id, None)
+    _DURABLE_STATE_CACHE.pop(thread_id, None)
 
-    # Set tool context
+    # Set tool context before aliasing it to the session thread.
     set_tool_context(config, project)
+    set_active_thread(thread_id)
+    _prompt_cache_project_id = str(project.id or "")
     _llm_config = config
     clear_model_cancel()
 
@@ -2338,20 +2603,45 @@ def build_graph(config: AppConfig, project: Project, checkpointer=None):
     # Fixed ratio: compact at 50% of context window
     COMPACTION_RATIO = 0.50
     compaction_threshold = int(ctx_window * COMPACTION_RATIO)
+    summary_llm = get_llm(
+        config,
+        enable_thinking=False,
+        capture_reasoning=False,
+        max_output_tokens=4096,
+    )
     _compactor = Compactor(
         token_threshold=compaction_threshold,
         keep_recent=20,
         context_window=ctx_window,
+        summary_llm=summary_llm,
     )
+    _compactor.set_tool_schema_tokens(_bound_tool_schema_tokens())
 
-    # Build tool node
+    # Build tool node. Bind the session context on the worker before tools run
+    # so _safe_call's copied context sees the right project.
     tool_node = ToolNode(ALL_TOOLS)
+
+    def _tools_node(state: AgentState, config=None):
+        from apk_agent.agent.execution_context import bind_worker_execution_context
+
+        thread_key = _active_thread_id
+        configurable = None
+        if isinstance(config, dict):
+            configurable = config.get("configurable")
+        elif config is not None:
+            configurable = getattr(config, "configurable", None)
+        if isinstance(configurable, dict):
+            thread_key = configurable.get("thread_id") or thread_key
+        bind_worker_execution_context(thread_key)
+        if config is None:
+            return tool_node.invoke(state)
+        return tool_node.invoke(state, config)
 
     # Build graph
     graph = StateGraph(AgentState)
 
     graph.add_node("agent", agent_node)
-    graph.add_node("tools", tool_node)
+    graph.add_node("tools", _tools_node)
     graph.add_node("tools_post", tools_postprocess)
     graph.add_node("human_review", human_review_node)
     graph.add_node("human_step", human_step_node)

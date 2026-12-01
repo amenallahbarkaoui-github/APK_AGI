@@ -6,6 +6,7 @@ the old module-level access style through lightweight proxy objects.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import MutableMapping, MutableSequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -32,22 +33,92 @@ _ACTIVE_CONTEXT: ContextVar[ExecutionContext | None] = ContextVar(
     "apk_agent_execution_context",
     default=None,
 )
+_THREAD_ID: ContextVar[str | None] = ContextVar(
+    "apk_agent_execution_thread_id",
+    default=None,
+)
+_CONTEXT_REGISTRY: dict[str, ExecutionContext] = {}
+_CONTEXT_LOCK = threading.Lock()
+
+
+def _register_context(thread_id: str, context: ExecutionContext) -> None:
+    key = str(thread_id or "").strip() or "__default__"
+    with _CONTEXT_LOCK:
+        _CONTEXT_REGISTRY[key] = context
+    _THREAD_ID.set(key)
+
+
+def _lookup_context(thread_id: str | None) -> ExecutionContext | None:
+    key = str(thread_id or "").strip()
+    if not key:
+        return None
+    with _CONTEXT_LOCK:
+        return _CONTEXT_REGISTRY.get(key)
 
 
 def get_active_execution_context() -> ExecutionContext:
     """Return the current execution context.
 
-    Falls back to a legacy singleton so older code paths keep working even if a
-    caller has not explicitly initialised a session context yet.
+    Falls back to the registry for this thread id, then a legacy singleton, so
+    older code paths keep working even if a caller has not explicitly
+    initialised a session context yet.
     """
     context = _ACTIVE_CONTEXT.get()
-    return context if context is not None else _LEGACY_CONTEXT
+    if context is not None:
+        return context
+    registered = _lookup_context(_THREAD_ID.get())
+    if registered is not None:
+        _ACTIVE_CONTEXT.set(registered)
+        return registered
+    return _LEGACY_CONTEXT
 
 
-def set_active_execution_context(config: Any, project: Any) -> ExecutionContext:
-    """Create and activate a fresh session context."""
+def set_active_execution_context(
+    config: Any,
+    project: Any,
+    thread_id: str | None = None,
+) -> ExecutionContext:
+    """Create and activate a fresh session context.
+
+    The context is stored under ``thread_id`` (or the current thread key) and
+    becomes the legacy fallback for workers that have not bound a context yet.
+    """
+    global _LEGACY_CONTEXT
     context = ExecutionContext(config=config, project=project)
     _ACTIVE_CONTEXT.set(context)
+    _LEGACY_CONTEXT = context
+    _register_context(thread_id or _THREAD_ID.get() or "__default__", context)
+    return context
+
+
+def note_execution_thread(thread_id: str) -> None:
+    """Alias the active session context to a LangGraph thread id."""
+    global _LEGACY_CONTEXT
+    key = str(thread_id or "").strip() or "__default__"
+    context = _ACTIVE_CONTEXT.get()
+    if context is None:
+        context = _lookup_context(_THREAD_ID.get()) or _LEGACY_CONTEXT
+    if context is not None and (context.config is not None or context.project is not None):
+        _LEGACY_CONTEXT = context
+        _ACTIVE_CONTEXT.set(context)
+        _register_context(key, context)
+        return
+    _THREAD_ID.set(key)
+
+
+def bind_worker_execution_context(thread_id: str | None = None) -> ExecutionContext:
+    """Install the registered session context on the current worker thread."""
+    global _LEGACY_CONTEXT
+    key = str(thread_id or _THREAD_ID.get() or "__default__").strip() or "__default__"
+    context = _lookup_context(key)
+    if context is None:
+        context = _LEGACY_CONTEXT
+    _ACTIVE_CONTEXT.set(context)
+    _THREAD_ID.set(key)
+    if context is not None and (context.config is not None or context.project is not None):
+        _LEGACY_CONTEXT = context
+        with _CONTEXT_LOCK:
+            _CONTEXT_REGISTRY.setdefault(key, context)
     return context
 
 
