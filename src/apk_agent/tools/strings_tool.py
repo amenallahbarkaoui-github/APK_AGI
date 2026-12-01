@@ -54,7 +54,7 @@ def extract_strings(
         return {"success": False, "error": f"File not found: {apk_path}"}
 
     try:
-        raw_strings = _extract_from_zip(apk_path, min_length, scan_all_files)
+        raw_strings = _extract_from_zip(apk_path, min_length, scan_all_files, max_strings)
     except Exception as e:
         return {"success": False, "error": f"Failed to read APK: {e}"}
 
@@ -98,41 +98,44 @@ def _extract_from_zip(
     apk_path: Path,
     min_length: int,
     scan_all: bool,
+    max_strings: int | None = None,
 ) -> list[str]:
     """Open APK as ZIP, extract printable strings from .dex entries."""
+    from apk_agent.progress import check_cancelled
+
     strings: list[str] = []
 
     with zipfile.ZipFile(apk_path, "r") as zf:
         for name in zf.namelist():
+            check_cancelled()
             if not scan_all:
                 # Only scan .dex files by default
                 if not name.endswith(".dex"):
                     continue
+            remaining = None if max_strings is None else max_strings - len(strings)
+            if remaining is not None and remaining <= 0:
+                break
             try:
                 data = zf.read(name)
             except Exception:
                 continue
-            strings.extend(_extract_printable(data, min_length))
+            strings.extend(_extract_printable(data, min_length, remaining))
 
     return strings
 
 
-def _extract_printable(data: bytes, min_length: int) -> list[str]:
+def _extract_printable(data: bytes, min_length: int, max_strings: int | None = None) -> list[str]:
     """Extract printable ASCII strings from raw bytes."""
+    from apk_agent.progress import check_cancelled
+
+    if min_length < 1:
+        min_length = 1
+    pattern = re.compile(rb"[\x20-\x7e]{%d,}" % min_length)
     result: list[str] = []
-    current: list[str] = []
-
-    for byte in data:
-        # Printable ASCII range (32-126)
-        if 32 <= byte <= 126:
-            current.append(chr(byte))
-        else:
-            if len(current) >= min_length:
-                result.append("".join(current))
-            current = []
-
-    # Don't forget the last accumulation
-    if len(current) >= min_length:
-        result.append("".join(current))
-
+    for index, match in enumerate(pattern.finditer(data), start=1):
+        if index % 1000 == 0:
+            check_cancelled()
+        result.append(match.group().decode("ascii"))
+        if max_strings is not None and len(result) >= max_strings:
+            break
     return result

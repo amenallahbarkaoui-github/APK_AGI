@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from apk_agent.progress import check_cancelled
 from apk_agent.tools.advanced_search import _is_third_party_path
 from apk_agent.tools.semantic_core import (
     CAPABILITY_KINDS,
@@ -929,6 +930,7 @@ def recover_hidden_state_model(index, *, focus_hint: str = "", max_candidates: i
     _emit_progress(4, f"Scanning {total_classes} classes for candidate state models")
 
     for class_idx, smali_class in enumerate(_sorted_classes(index), start=1):
+        check_cancelled()
         if _is_third_party_path(smali_class.file_path):
             continue
         score, evidence = _candidate_class_score(smali_class)
@@ -987,6 +989,7 @@ def recover_hidden_state_model(index, *, focus_hint: str = "", max_candidates: i
             continue
 
         for method in all_methods:
+            check_cancelled()
             owner_class = method.full_signature.split("->", 1)[0] if "->" in method.full_signature else ""
             owner_info = index.get_class(owner_class)
             if owner_info is not None and _is_third_party_path(owner_info.file_path):

@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from apk_agent.progress import check_cancelled
 from apk_agent.tools.patch_strategy import (
     annotate_runtime_hook_recommendations,
     summarize_runtime_hook_recommendations,
@@ -67,6 +68,7 @@ def build_behavior_graph(
 
     # Warm the widest semantic views first so narrower downstream consumers
     # (app knowledge, enforcement context, query helpers) reuse the same pass.
+    check_cancelled()
     _emit_progress(4, "Preparing behavior graph inputs")
     _emit_progress(8, "Recovering semantic architecture layers")
     get_cached_semantic_architecture(
@@ -75,6 +77,7 @@ def build_behavior_graph(
         max_per_role=20,
         progress_callback=lambda pct, detail: _emit_progress(8 + (pct * 0.18), detail),
     )
+    check_cancelled()
     _emit_progress(28, "Recovering hidden-state model")
     get_cached_hidden_state_model(
         index,
@@ -82,10 +85,12 @@ def build_behavior_graph(
         max_candidates=50,
         progress_callback=lambda pct, detail: _emit_progress(28 + (pct * 0.18), detail),
     )
+    check_cancelled()
     _emit_progress(48, "Profiling guard and revalidation surfaces")
     get_cached_guard_surface_profile(index, focus_hint=focus_hint, max_clusters=50)
     _emit_progress(58, "Guard surface profile ready")
 
+    check_cancelled()
     _emit_progress(60, "Building application knowledge pack")
     app_pack = build_app_knowledge_pack(
         index,
@@ -121,6 +126,7 @@ def build_behavior_graph(
             "summary": {},
         }
 
+    check_cancelled()
     _emit_progress(74, "Recovering enforcement surfaces")
     enforcement = find_enforcement_surfaces(
         index,
@@ -133,6 +139,7 @@ def build_behavior_graph(
         warnings.append(str(enforcement.get("error", "enforcement surface recovery failed")))
         enforcement = {"surfaces": [], "summary": {}, "role_summary": {}, "total_candidates": 0}
 
+    check_cancelled()
     _emit_progress(94, "Assembling behavior graph records")
     feature_controls = _build_feature_controls(
         enforcement.get("surfaces", []),
@@ -511,6 +518,7 @@ def _build_feature_controls(
     controls: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
     for surface in enforcement_surfaces:
+        check_cancelled()
         entry = {
             "action": _surface_action(surface),
             "origin": _surface_origin(surface),

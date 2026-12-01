@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from apk_agent.parallelism import recommended_file_scan_workers
-from apk_agent.progress import report_progress
+from apk_agent.progress import ToolCancelled, check_cancelled, report_progress
 
-# Thread pool shared across searches (file I/O bound)
-_SEARCH_POOL = ThreadPoolExecutor(max_workers=recommended_file_scan_workers())
+_SEARCH_STALL_SEC = 60
 
 
 def read_file(path: str | Path, max_lines: int = 500, start_line: int = 0, end_line: int = 0) -> dict:
@@ -102,6 +101,7 @@ def search_in_files(
     # Collect files to search
     file_list: list[Path] = []
     for root, dirs, files in os.walk(directory):
+        check_cancelled()
         # Prune excluded directories (mutate dirs in-place for os.walk)
         if _exclude:
             dirs[:] = [d for d in dirs if d not in _exclude]
@@ -121,41 +121,90 @@ def search_in_files(
 
     all_matches: list[dict] = []
     files_done = 0
+    failed_files = 0
+    skipped_files = 0
     early_stop = False
 
     def _search_one(fpath: Path) -> list[dict]:
+        check_cancelled()
         hits = []
-        try:
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-            for i, line in enumerate(lines, 1):
-                if regex.search(line):
-                    hits.append({
-                        "file": str(fpath),
-                        "line_number": i,
-                        "line": line.strip()[:300],
-                    })
-        except Exception:
-            pass
+        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        for i, line in enumerate(lines, 1):
+            if regex.search(line):
+                hits.append({
+                    "file": str(fpath),
+                    "line_number": i,
+                    "line": line.strip()[:300],
+                })
         return hits
 
-    futures = {_SEARCH_POOL.submit(_search_one, fp): fp for fp in file_list}
-    for future in as_completed(futures):
-        if early_stop:
-            break
-        hits = future.result()
-        files_done += 1
-        if hits:
-            all_matches.extend(hits)
-        if files_done % 50 == 0 or files_done == total_files:
-            pct = files_done / total_files * 100
-            report_progress(pct, f"{files_done}/{total_files} files | {len(all_matches)} matches")
-        if len(all_matches) >= max_results:
-            early_stop = True
+    workers = recommended_file_scan_workers()
+    max_in_flight = max(1, workers * 4)
+    executor = ThreadPoolExecutor(max_workers=workers)
+    pending: dict = {}
+    file_iter = iter(file_list)
+
+    def _submit_more() -> None:
+        while len(pending) < max_in_flight:
+            try:
+                fpath = next(file_iter)
+            except StopIteration:
+                return
+            pending[executor.submit(_search_one, fpath)] = fpath
+
+    def _stop_executor() -> None:
+        for future in list(pending):
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        pending.clear()
+
+    try:
+        _submit_more()
+        while pending and not early_stop:
+            check_cancelled()
+            finished, _not_done = wait(set(pending), timeout=_SEARCH_STALL_SEC, return_when=FIRST_COMPLETED)
+            if not finished:
+                skipped_files = len(pending) + sum(1 for _ in file_iter)
+                _stop_executor()
+                break
+            for future in finished:
+                pending.pop(future, None)
+                try:
+                    hits = future.result()
+                except ToolCancelled:
+                    raise
+                except Exception:
+                    failed_files += 1
+                    continue
+                files_done += 1
+                if hits:
+                    all_matches.extend(hits)
+                if len(all_matches) >= max_results:
+                    early_stop = True
+                    skipped_files = len(pending) + sum(1 for _ in file_iter)
+                    _stop_executor()
+                    break
+            if files_done % 50 == 0 or files_done == total_files:
+                pct = files_done / max(total_files, 1) * 100
+                report_progress(pct, f"{files_done}/{total_files} files | {len(all_matches)} matches")
+            if not early_stop:
+                _submit_more()
+    except ToolCancelled:
+        skipped_files = len(pending) + sum(1 for _ in file_iter)
+        _stop_executor()
+        raise
+    finally:
+        if pending:
+            _stop_executor()
+        else:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     return {
         "success": True,
         "pattern": pattern,
         "files_searched": files_done,
+        "failed_files": failed_files,
+        "skipped_files": skipped_files,
         "total_matches": len(all_matches),
         "truncated": len(all_matches) >= max_results,
         "matches": all_matches[:max_results],

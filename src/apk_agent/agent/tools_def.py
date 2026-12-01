@@ -8,6 +8,8 @@ All tools are wrapped with error recovery — they never crash the agent.
 from __future__ import annotations
 
 import json
+import os
+import re
 import traceback
 import uuid
 import threading
@@ -34,7 +36,17 @@ from apk_agent.agent.execution_context import (
     set_active_execution_context,
     set_runtime_slot,
 )
-from apk_agent.progress import progress_manager, report_progress, set_current_task
+from apk_agent.progress import (
+    ToolCancelled,
+    blocking_orphan,
+    cancel_task,
+    check_cancelled,
+    finish_worker,
+    progress_manager,
+    register_orphan,
+    report_progress,
+    set_current_task,
+)
 
 # We use a module-level config holder that gets set at graph construction time.
 _config = CONFIG_PROXY
@@ -1529,7 +1541,8 @@ def _materialize_tool_output(tool_name: str, result: str) -> str:
 
 
 _DEFAULT_TOOL_TIMEOUT = 3000
-_TOOL_TIMEOUT_OVERRIDES: dict[str, int | None] = {
+_LONG_SCAN_TIMEOUT = 3600
+_TOOL_TIMEOUT_OVERRIDES: dict[str, int] = {
     # Heavy full-project precomputation can legitimately take a very long time.
     "apktool_decompile": 3600,
     "apktool_build": 3600,
@@ -1538,22 +1551,54 @@ _TOOL_TIMEOUT_OVERRIDES: dict[str, int | None] = {
     "unified_scan": 1800,
     "analyze_data_flow": 1800,
     "run_taint_analysis": 1800,
-    # These whole-project semantic and verification passes can legitimately run for a long time.
-    # `None` disables the timeout completely.
-    "build_behavior_graph": None,
-    "recover_hidden_state_model": None,
-    "find_dynamic_checks": None,
-    "verify_bypass_completeness": None,
+    "build_behavior_graph": _LONG_SCAN_TIMEOUT,
+    "recover_hidden_state_model": _LONG_SCAN_TIMEOUT,
+    "find_dynamic_checks": _LONG_SCAN_TIMEOUT,
+    "verify_bypass_completeness": _LONG_SCAN_TIMEOUT,
     "find_enforcement_surfaces": 7200,
 }
 
 
-def _tool_timeout_seconds(tool_name: str) -> int | None:
-    return _TOOL_TIMEOUT_OVERRIDES.get(tool_name, _DEFAULT_TOOL_TIMEOUT)
+def _tool_timeout_seconds(tool_name: str) -> int:
+    """Finite timeout for a tool. TOOL_TIMEOUT_<NAME> overrides the table."""
+    env_name = f"TOOL_TIMEOUT_{tool_name.upper()}"
+    raw = os.environ.get(env_name)
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return parsed
+    value = _TOOL_TIMEOUT_OVERRIDES.get(tool_name, _DEFAULT_TOOL_TIMEOUT)
+    if not isinstance(value, (int, float)) or value <= 0:
+        return _LONG_SCAN_TIMEOUT
+    return int(value)
+
+
+def _timeout_payload(tool_name: str, timeout_seconds: float) -> str:
+    return json.dumps({
+        "success": False,
+        "error": f"Tool '{tool_name}' timed out after {timeout_seconds}s.",
+        "recovery_hint": "The tool took too long. Try a more targeted approach or smaller scope.",
+    })
 
 
 def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> str:
     """Wrap any tool function with progress tracking, caching, error recovery, and timeout."""
+    live_orphan = blocking_orphan(tool_name)
+    if live_orphan is not None:
+        return json.dumps({
+            "success": False,
+            "error": (
+                f"Tool '{tool_name}' is still finishing in the background "
+                f"(orphan '{live_orphan.get('name', tool_name)}') and cannot be started again until it exits."
+            ),
+            "orphan": live_orphan.get("name", tool_name),
+            "started_at": live_orphan.get("started_at"),
+            "recovery_hint": "Wait for the background tool to finish, or restart the agent if it stays stuck.",
+        })
+
     # Check cache for expensive idempotent tools
     cache_key = None
     if tool_name in _CACHEABLE_TOOLS:
@@ -1571,19 +1616,22 @@ def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> 
     task_id = f"tool_{tool_name}_{uuid.uuid4().hex[:4]}"
     set_current_task(task_id)
     progress_manager.start_task(task_id, tool_name)
+    started_at = time.time()
 
     timeout_seconds = _tool_timeout_seconds(tool_name)
 
     try:
         # Run tool with a timeout to prevent the caller from blocking forever.
         # A daemon worker lets the turn continue even if the tool ignores the timeout.
+        # copy_context() carries the task id ContextVar into the worker.
         run_context = copy_context()
+        set_current_task(None)
         result_holder: dict[str, str] = {}
         worker_exception: BaseException | None = None
         finished = threading.Event()
 
         def _run_in_worker():
-            # report_progress() uses thread-local task binding, so the worker
+            # report_progress() uses the task ContextVar, so the worker
             # thread must register the current tool task before executing.
             nonlocal worker_exception
             try:
@@ -1592,6 +1640,7 @@ def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> 
             except BaseException as exc:  # propagate the original failure on the caller thread
                 worker_exception = exc
             finally:
+                finish_worker(task_id)
                 finished.set()
 
         worker = threading.Thread(
@@ -1603,12 +1652,14 @@ def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> 
         worker.start()
 
         if not finished.wait(timeout_seconds):
+            cancel_task(task_id)
+            register_orphan(task_id, tool_name, started_at, worker, timeout_seconds)
             progress_manager.complete_task(task_id, success=False, error="Tool execution timed out")
-            return json.dumps({
-                "success": False,
-                "error": f"Tool '{tool_name}' timed out after {timeout_seconds}s.",
-                "recovery_hint": "The tool took too long. Try a more targeted approach or smaller scope.",
-            })
+            return _timeout_payload(tool_name, timeout_seconds)
+
+        if isinstance(worker_exception, ToolCancelled):
+            progress_manager.complete_task(task_id, success=False, error="Tool execution timed out")
+            return _timeout_payload(tool_name, timeout_seconds)
 
         if worker_exception is not None:
             raise worker_exception
@@ -2839,12 +2890,15 @@ def aapt2_dump() -> str:
     """
     from apk_agent.tools.aapt2 import dump_badging
 
-    result = dump_badging(
-        aapt2_bin=_config.get_tool_path("aapt2") or "aapt2",
-        apk_path=_project.apk_path,
-        log_file=_log_file(),
-    )
-    return result.to_llm_str()
+    def _run():
+        result = dump_badging(
+            aapt2_bin=_config.get_tool_path("aapt2") or "aapt2",
+            apk_path=_project.apk_path,
+            log_file=_log_file(),
+        )
+        return result.to_llm_str()
+
+    return _safe_call(_run, "aapt2_dump")
 
 
 @tool
@@ -6610,6 +6664,104 @@ def deobfuscate_names(class_descriptor: str) -> str:
 # Dynamic lifecycle checks — find runtime re-validation
 # ---------------------------------------------------------------------------
 
+_LIFECYCLE_HOOKS = (
+    "onResume", "onStart", "onRestart", "onWindowFocusChanged",
+    "onAttachedToWindow", "onConfigurationChanged", "onNewIntent",
+)
+_PREMIUM_INDICATORS_RE = re.compile(
+    r"premium|isPro|isVip|isPaid|isTrial|isExpired|isFree|"
+    r"subscription|license|purchas|billing|getType|getPlan|"
+    r"TRIER|TRIAL|FREE|PREMIUM|PRO|VIP",
+    re.IGNORECASE,
+)
+_BEHAVIORAL_INDICATORS_RE = re.compile(
+    r"BillingClient|Purchase|SharedPreferences|getBoolean|getString|getInt|"
+    r"invoke-.*->(?:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z)\(\)Z",
+)
+_TIMER_PATTERNS_RE = re.compile(
+    r"Handler|Runnable|postDelayed|scheduleAtFixedRate|Timer|"
+    r"CountDownTimer|AlarmManager|WorkManager",
+)
+_BROADCAST_PATTERNS_RE = re.compile(
+    r"BroadcastReceiver|onReceive|registerReceiver|"
+    r"PACKAGE_REPLACED|MY_PACKAGE_REPLACED",
+)
+_URL_PATTERN_RE = re.compile(r'https?://[^\s"<>\')]+', re.IGNORECASE)
+_RETROFIT_PATTERN_RE = re.compile(
+    r'@(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\(\s*"([^"]+)"'
+)
+_DYNAMIC_LIFECYCLE_CAP = 30
+_DYNAMIC_TIMER_CAP = 20
+_DYNAMIC_BROADCAST_CAP = 10
+_URL_RECORD_CAP = 80
+_DEEPLINK_CAP = 20
+
+
+def _scan_dynamic_method_once(
+    rel: str,
+    method_header: str,
+    body: list[str],
+    body_text: str,
+    start_line: int,
+    lifecycle_checks: list[dict],
+    timer_checks: list[dict],
+    broadcast_checks: list[dict],
+) -> None:
+    """Scan one method body a single time and stop once each result cap is full."""
+    if len(lifecycle_checks) < _DYNAMIC_LIFECYCLE_CAP:
+        for hook in _LIFECYCLE_HOOKS:
+            if hook not in method_header:
+                continue
+            prem_matches = _PREMIUM_INDICATORS_RE.findall(body_text)
+            behavioral_matches = _BEHAVIORAL_INDICATORS_RE.findall(body_text)
+            if prem_matches or behavioral_matches:
+                all_indicators = list(set(prem_matches))[:5]
+                if behavioral_matches and not prem_matches:
+                    all_indicators = ["[behavioral:" + m[:30] + "]" for m in behavioral_matches[:3]]
+                lifecycle_checks.append({
+                    "file": rel,
+                    "line": start_line,
+                    "method": method_header[:80],
+                    "lifecycle_hook": hook,
+                    "premium_indicators": all_indicators,
+                    "detection_type": "named" if prem_matches else "behavioral",
+                })
+            break
+
+    if len(timer_checks) < _DYNAMIC_TIMER_CAP and _TIMER_PATTERNS_RE.search(body_text):
+        if _PREMIUM_INDICATORS_RE.search(body_text) or _BEHAVIORAL_INDICATORS_RE.search(body_text):
+            instruction = ""
+            line_no = start_line
+            for offset, raw in enumerate(body):
+                stripped = raw.strip()
+                if _TIMER_PATTERNS_RE.search(stripped):
+                    instruction = stripped[:100]
+                    line_no = start_line + offset
+                    break
+            timer_checks.append({
+                "file": rel,
+                "line": line_no,
+                "method": method_header[:80],
+                "instruction": instruction,
+            })
+
+    if len(broadcast_checks) < _DYNAMIC_BROADCAST_CAP and _BROADCAST_PATTERNS_RE.search(body_text):
+        if _PREMIUM_INDICATORS_RE.search(body_text):
+            instruction = ""
+            line_no = start_line
+            for offset, raw in enumerate(body):
+                stripped = raw.strip()
+                if _BROADCAST_PATTERNS_RE.search(stripped):
+                    instruction = stripped[:100]
+                    line_no = start_line + offset
+                    break
+            broadcast_checks.append({
+                "file": rel,
+                "line": line_no,
+                "method": method_header[:80],
+                "instruction": instruction,
+            })
+
 
 @tool
 def find_dynamic_checks() -> str:
@@ -6626,107 +6778,71 @@ def find_dynamic_checks() -> str:
     premium_indicator, line), timer_checks, broadcast_checks.
     """
     def _run():
-        import re
-
         apk_dir = _project.apktool_dir
         smali_dirs = [d for d in apk_dir.iterdir() if d.is_dir() and d.name.startswith("smali")]
         if not smali_dirs:
             return json.dumps({"success": False, "error": "No smali directories."})
 
-        lifecycle_hooks = [
-            "onResume", "onStart", "onRestart", "onWindowFocusChanged",
-            "onAttachedToWindow", "onConfigurationChanged", "onNewIntent",
-        ]
-        # Named premium indicators (for non-obfuscated code)
-        premium_indicators = re.compile(
-            r"premium|isPro|isVip|isPaid|isTrial|isExpired|isFree|"
-            r"subscription|license|purchas|billing|getType|getPlan|"
-            r"TRIER|TRIAL|FREE|PREMIUM|PRO|VIP",
-            re.IGNORECASE,
-        )
-        # Behavioral premium indicators (for obfuscated code)
-        # These catch calls to known entity classes or billing APIs inside lifecycle hooks
-        behavioral_indicators = re.compile(
-            r"BillingClient|Purchase|SharedPreferences|getBoolean|getString|getInt|"
-            r"invoke-.*->(?:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z)\(\)Z",
-        )
-        timer_patterns = re.compile(
-            r"Handler|Runnable|postDelayed|scheduleAtFixedRate|Timer|"
-            r"CountDownTimer|AlarmManager|WorkManager",
-        )
-        broadcast_patterns = re.compile(
-            r"BroadcastReceiver|onReceive|registerReceiver|"
-            r"PACKAGE_REPLACED|MY_PACKAGE_REPLACED",
-        )
-
         lifecycle_checks: list[dict] = []
         timer_checks: list[dict] = []
         broadcast_checks: list[dict] = []
+        files_seen = 0
+        stop = False
 
         for sd in smali_dirs:
-            for sf in sd.rglob("*.smali"):
-                try:
-                    content = sf.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    continue
-
-                lines = content.splitlines()
-                rel = str(sf.relative_to(apk_dir))
-                current_method = ""
-
-                for i, line in enumerate(lines):
-                    s = line.strip()
-
-                    if s.startswith(".method"):
-                        current_method = s
-                    elif s.startswith(".end method"):
-                        current_method = ""
-
-                    if not current_method:
+            if stop:
+                break
+            for root, _dirs, files in os.walk(sd):
+                check_cancelled()
+                if stop:
+                    break
+                for fname in files:
+                    if not fname.endswith(".smali"):
+                        continue
+                    files_seen += 1
+                    if files_seen % 200 == 0:
+                        report_progress(
+                            min(95, files_seen / 20),
+                            f"Scanning dynamic checks: {files_seen} files",
+                        )
+                    sf = Path(root) / fname
+                    try:
+                        content = sf.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
                         continue
 
-                    # Check lifecycle hooks
-                    for hook in lifecycle_hooks:
-                        if hook in current_method:
-                            # Look for premium indicators in a wider window (50 lines)
-                            window = "\n".join(lines[i:i + 50])
-                            prem_matches = premium_indicators.findall(window)
-                            # Also check behavioral indicators for obfuscated code
-                            behavioral_matches = behavioral_indicators.findall(window)
-                            if prem_matches or behavioral_matches:
-                                all_indicators = list(set(prem_matches))[:5]
-                                if behavioral_matches and not prem_matches:
-                                    all_indicators = ["[behavioral:" + m[:30] + "]" for m in behavioral_matches[:3]]
-                                lifecycle_checks.append({
-                                    "file": rel,
-                                    "line": i + 1,
-                                    "method": current_method[:80],
-                                    "lifecycle_hook": hook,
-                                    "premium_indicators": all_indicators,
-                                    "detection_type": "named" if prem_matches else "behavioral",
-                                })
-                            break
-
-                    # Timer-based checks (wider window: ±10/+15 lines)
-                    if timer_patterns.search(s) and (
-                        premium_indicators.search("\n".join(lines[max(0, i - 10):i + 15]))
-                        or behavioral_indicators.search("\n".join(lines[max(0, i - 10):i + 15]))
-                    ):
-                        timer_checks.append({
-                            "file": rel, "line": i + 1,
-                            "method": current_method[:80],
-                            "instruction": s[:100],
-                        })
-
-                    # Broadcast receiver checks
-                    if broadcast_patterns.search(s) and premium_indicators.search(
-                        "\n".join(lines[max(0, i - 5):i + 10])
-                    ):
-                        broadcast_checks.append({
-                            "file": rel, "line": i + 1,
-                            "method": current_method[:80],
-                            "instruction": s[:100],
-                        })
+                    lines = content.splitlines()
+                    rel = str(sf.relative_to(apk_dir))
+                    method_start = None
+                    method_header = ""
+                    for i, line in enumerate(lines):
+                        s = line.strip()
+                        if s.startswith(".method"):
+                            method_start = i
+                            method_header = s
+                        elif s.startswith(".end method") and method_start is not None:
+                            body = lines[method_start:i + 1]
+                            body_text = "\n".join(body)
+                            _scan_dynamic_method_once(
+                                rel,
+                                method_header,
+                                body,
+                                body_text,
+                                method_start + 1,
+                                lifecycle_checks,
+                                timer_checks,
+                                broadcast_checks,
+                            )
+                            method_start = None
+                            if (
+                                len(lifecycle_checks) >= _DYNAMIC_LIFECYCLE_CAP
+                                and len(timer_checks) >= _DYNAMIC_TIMER_CAP
+                                and len(broadcast_checks) >= _DYNAMIC_BROADCAST_CAP
+                            ):
+                                stop = True
+                                break
+                    if stop:
+                        break
 
         return json.dumps({
             "success": True,
@@ -6766,118 +6882,129 @@ def extract_all_urls() -> str:
     url_domains (unique domain list), deeplinks (from manifest).
     """
     def _run():
-        import re
+        from urllib.parse import urlparse
 
         apk_dir = _project.apktool_dir
-        url_pattern = re.compile(r'https?://[^\s"<>\')]+', re.IGNORECASE)
-        retrofit_pattern = re.compile(r'@(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\(\s*"([^"]+)"')
-        webview_pattern = re.compile(r'const-string\s+\w+,\s*"(https?://[^"]+)"')
-
         urls: list[dict] = []
         seen_urls: set[str] = set()
         deeplinks: list[dict] = []
+        domains: set[str] = set()
+        total_deeplinks = 0
+        files_seen = 0
 
-        # --- Scan smali files ---
+        def _remember_url(val: str, rel: str, line_no: int, method: str, url_type: str) -> None:
+            if val in seen_urls or val.startswith("http://schemas."):
+                return
+            seen_urls.add(val)
+            try:
+                hostname = urlparse(val).hostname
+            except Exception:
+                hostname = None
+            if hostname:
+                domains.add(hostname)
+            if len(urls) >= _URL_RECORD_CAP:
+                return
+            urls.append({
+                "url": val[:200],
+                "file": rel,
+                "line": line_no,
+                "method": method[:60],
+                "type": url_type,
+            })
+
         smali_dirs = [d for d in apk_dir.iterdir() if d.is_dir() and d.name.startswith("smali")]
         for sd in smali_dirs:
-            for sf in sd.rglob("*.smali"):
-                try:
-                    content = sf.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    continue
-                lines = content.splitlines()
-                rel = str(sf.relative_to(apk_dir))
-                current_method = ""
-                for i, line in enumerate(lines):
-                    s = line.strip()
-                    if s.startswith(".method"):
-                        current_method = s.split()[-1] if s.split() else s
-                    elif s.startswith(".end method"):
-                        current_method = ""
-
-                    if s.startswith("const-string"):
-                        # Extract the string value
+            for root, _dirs, files in os.walk(sd):
+                check_cancelled()
+                for fname in files:
+                    if not fname.endswith(".smali"):
+                        continue
+                    files_seen += 1
+                    if files_seen % 200 == 0:
+                        report_progress(min(95, files_seen / 20), f"Extracting URLs: {files_seen} files")
+                    sf = Path(root) / fname
+                    try:
+                        lines = sf.read_text(encoding="utf-8", errors="replace").splitlines()
+                    except Exception:
+                        continue
+                    rel = str(sf.relative_to(apk_dir))
+                    current_method = ""
+                    for i, line in enumerate(lines):
+                        s = line.strip()
+                        if s.startswith(".method"):
+                            current_method = s.split()[-1] if s.split() else s
+                            continue
+                        if s.startswith(".end method"):
+                            current_method = ""
+                            continue
+                        if not s.startswith("const-string"):
+                            continue
                         quote_start = s.find('"')
                         quote_end = s.rfind('"')
-                        if quote_start != -1 and quote_end > quote_start:
-                            val = s[quote_start + 1:quote_end]
-                            url_match = url_pattern.match(val)
-                            if url_match and val not in seen_urls:
-                                seen_urls.add(val)
-                                url_type = "api_endpoint"
-                                if "loadUrl" in "\n".join(lines[max(0, i):i + 5]):
-                                    url_type = "webview"
-                                elif any(kw in val.lower() for kw in ("api", "v1", "v2", "graphql", "rest")):
-                                    url_type = "api_endpoint"
-                                elif any(kw in val.lower() for kw in (".js", ".css", ".html", ".htm")):
-                                    url_type = "web_resource"
-                                urls.append({
-                                    "url": val[:200],
-                                    "file": rel,
-                                    "line": i + 1,
-                                    "method": current_method[:60],
-                                    "type": url_type,
-                                })
+                        if quote_start == -1 or quote_end <= quote_start:
+                            continue
+                        val = s[quote_start + 1:quote_end]
+                        if not _URL_PATTERN_RE.match(val):
+                            continue
+                        url_type = "api_endpoint"
+                        if any("loadUrl" in lines[j] for j in range(i, min(i + 5, len(lines)))):
+                            url_type = "webview"
+                        elif any(kw in val.lower() for kw in (".js", ".css", ".html", ".htm")):
+                            url_type = "web_resource"
+                        _remember_url(val, rel, i + 1, current_method, url_type)
 
-        # --- Scan manifest for deeplinks ---
         manifest = apk_dir / "AndroidManifest.xml"
         if manifest.is_file():
+            check_cancelled()
             try:
-                mftext = manifest.read_text(encoding="utf-8", errors="replace")
-                # Find intent-filter data elements with scheme+host
                 import xml.etree.ElementTree as ET
-                root = ET.fromstring(mftext)
+                root = ET.fromstring(manifest.read_text(encoding="utf-8", errors="replace"))
                 ns = {"android": "http://schemas.android.com/apk/res/android"}
                 for data in root.iter("data"):
                     scheme = data.get(f"{{{ns['android']}}}scheme", "")
                     host = data.get(f"{{{ns['android']}}}host", "")
                     path = data.get(f"{{{ns['android']}}}path", "")
-                    pathPrefix = data.get(f"{{{ns['android']}}}pathPrefix", "")
+                    path_prefix = data.get(f"{{{ns['android']}}}pathPrefix", "")
                     if scheme:
-                        deeplink_url = f"{scheme}://{host}{path or pathPrefix}"
-                        deeplinks.append({"url": deeplink_url, "scheme": scheme, "host": host})
+                        total_deeplinks += 1
+                        if len(deeplinks) < _DEEPLINK_CAP:
+                            deeplinks.append({
+                                "url": f"{scheme}://{host}{path or path_prefix}",
+                                "scheme": scheme,
+                                "host": host,
+                            })
             except Exception:
                 pass
 
-        # --- Scan resource XMLs for URLs ---
         res_dir = apk_dir / "res"
         if res_dir.is_dir():
-            for xml_file in res_dir.rglob("*.xml"):
-                try:
-                    xml_text = xml_file.read_text(encoding="utf-8", errors="replace")
-                    for m in url_pattern.finditer(xml_text):
-                        u = m.group()
-                        if u not in seen_urls and not u.startswith("http://schemas."):
-                            seen_urls.add(u)
-                            urls.append({
-                                "url": u[:200],
-                                "file": str(xml_file.relative_to(apk_dir)),
-                                "line": 0,
-                                "method": "",
-                                "type": "resource_xml",
-                            })
-                except Exception:
-                    continue
-
-        # Unique domains
-        domains: set[str] = set()
-        for u in urls:
-            try:
-                from urllib.parse import urlparse
-                parsed = urlparse(u["url"])
-                if parsed.hostname:
-                    domains.add(parsed.hostname)
-            except Exception:
-                pass
+            for root, _dirs, files in os.walk(res_dir):
+                check_cancelled()
+                for fname in files:
+                    if not fname.endswith(".xml"):
+                        continue
+                    xml_file = Path(root) / fname
+                    try:
+                        xml_text = xml_file.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    for match in _URL_PATTERN_RE.finditer(xml_text):
+                        _remember_url(
+                            match.group(),
+                            str(xml_file.relative_to(apk_dir)),
+                            0,
+                            "",
+                            "resource_xml",
+                        )
 
         return json.dumps({
             "success": True,
-            "total_urls": len(urls),
+            "total_urls": len(seen_urls),
             "total_domains": len(domains),
-            "total_deeplinks": len(deeplinks),
+            "total_deeplinks": total_deeplinks,
             "url_domains": sorted(domains)[:30],
-            "urls": urls[:80],
-            "deeplinks": deeplinks[:20],
+            "urls": urls[:_URL_RECORD_CAP],
+            "deeplinks": deeplinks[:_DEEPLINK_CAP],
         }, ensure_ascii=False, indent=2)[:25000]
 
     return _safe_call(_run, "extract_all_urls", _cache_hint="all_urls")
@@ -7114,6 +7241,7 @@ def verify_bypass_completeness() -> str:
         report_progress(5, f"Preparing bypass verification across {total_smali_files} smali files")
 
         for index, (rel, sf) in enumerate(files_to_scan, start=1):
+            check_cancelled()
             if index == 1 or index == len(files_to_scan) or index % progress_step == 0:
                 pct = 15 + int((index / max(len(files_to_scan), 1)) * 80)
                 report_progress(min(pct, 95), f"Verifying bypass completeness: {index}/{len(files_to_scan)} files")

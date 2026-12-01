@@ -20,6 +20,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from apk_agent.progress import check_cancelled
+
 
 PACK_VERSION = 2
 STATE_SURFACE_TYPES = (
@@ -87,6 +89,7 @@ def build_source_of_truth_pack(
     security_surfaces = list(behavior.get("security_surfaces", []))
     network_behavior = dict(behavior.get("network_behavior", {}))
 
+    check_cancelled()
     _ingest_records(records, surfaces)
     _ingest_network_behavior(network_behavior, surfaces)
     _ingest_feature_controls(feature_controls, surfaces)
@@ -264,6 +267,7 @@ def query_source_of_truth(
 
 def _ingest_records(records: list[dict[str, Any]], surfaces: dict[str, dict[str, Any]]) -> None:
     for record in records:
+        check_cancelled()
         record_type = str(record.get("type", ""))
         class_name = str(record.get("class", ""))
         method_name = str(record.get("method", ""))
@@ -289,6 +293,7 @@ def _ingest_records(records: list[dict[str, Any]], surfaces: dict[str, dict[str,
 
 def _ingest_network_behavior(network_behavior: dict[str, Any], surfaces: dict[str, dict[str, Any]]) -> None:
     for path in network_behavior.get("paths", []):
+        check_cancelled()
         class_name = str(path.get("class", ""))
         method_name = str(path.get("method", ""))
         file_path = str(path.get("file", ""))
@@ -320,6 +325,7 @@ def _ingest_network_behavior(network_behavior: dict[str, Any], surfaces: dict[st
 
 def _ingest_feature_controls(feature_controls: list[dict[str, Any]], surfaces: dict[str, dict[str, Any]]) -> None:
     for control in feature_controls:
+        check_cancelled()
         class_name = str(control.get("class", ""))
         method_name = str(control.get("method", ""))
         field_ref = str(control.get("field", ""))
@@ -356,6 +362,7 @@ def _ingest_feature_controls(feature_controls: list[dict[str, Any]], surfaces: d
 
 def _ingest_enforcement_surfaces(enforcement_surfaces: list[dict[str, Any]], surfaces: dict[str, dict[str, Any]]) -> None:
     for surface_entry in enforcement_surfaces:
+        check_cancelled()
         class_name = str(surface_entry.get("class", ""))
         method_name = str(surface_entry.get("method", ""))
         file_path = str(surface_entry.get("file", ""))
@@ -384,6 +391,7 @@ def _ingest_enforcement_surfaces(enforcement_surfaces: list[dict[str, Any]], sur
 
 def _ingest_security_surfaces(security_surfaces: list[dict[str, Any]], surfaces: dict[str, dict[str, Any]]) -> None:
     for entry in security_surfaces:
+        check_cancelled()
         class_name = str(entry.get("class", ""))
         method_name = str(entry.get("method", ""))
         file_path = str(entry.get("file", ""))
@@ -407,6 +415,7 @@ def _ingest_state_transitions(
     relationships: dict[tuple[str, str, str], dict[str, Any]],
 ) -> None:
     for transition in state_transitions:
+        check_cancelled()
         transition_type = str(transition.get("transition_type", ""))
         source_ref = str(transition.get("source", ""))
         target_ref = str(transition.get("target", ""))
@@ -505,6 +514,7 @@ def _ingest_overwrite_controls(
     relationships: dict[tuple[str, str, str], dict[str, Any]],
 ) -> None:
     for control in feature_controls:
+        check_cancelled()
         control_role = str(control.get("control_role", ""))
         action = str(control.get("action", ""))
         if control_role != "state_overwrite" and action != "deactivate":
@@ -584,6 +594,7 @@ def _attach_relationships(
 
 def _finalize_surfaces(surfaces: dict[str, dict[str, Any]]) -> None:
     for surface in surfaces.values():
+        check_cancelled()
         scores = {name: float(surface["state_surface_scores"].get(name, 0.0)) for name in STATE_SURFACE_TYPES}
         ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
         best_surface, best_score = ordered[0]

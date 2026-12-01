@@ -15,17 +15,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import multiprocessing
 import os
 import re
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from apk_agent.parallelism import recommended_file_scan_workers
+from apk_agent.progress import ToolCancelled, check_cancelled
 
-# Thread pool for parallel file indexing
-_INDEX_POOL = ThreadPoolExecutor(max_workers=recommended_file_scan_workers())
+_log = logging.getLogger(__name__)
+_POOL_CHUNK = 200
+_POOL_STALL_SEC = 180
 
 # ---------------------------------------------------------------------------
 # Regex patterns
@@ -42,10 +46,135 @@ _RE_FIELD = re.compile(r"^\.field\s+(.*)", re.MULTILINE)
 # Build the code index
 # ---------------------------------------------------------------------------
 
+def _parse_index_chunk(tasks: list[tuple[str, str]]) -> list:
+    parsed = []
+    for fpath, base in tasks:
+        check_cancelled()
+        try:
+            parsed.append(_parse_smali_for_index(Path(fpath), Path(base)))
+        except ToolCancelled:
+            raise
+        except Exception:
+            parsed.append(None)
+    return parsed
+
+
+def _chunk_tasks(tasks: list[tuple[str, str]], size: int) -> list[list[tuple[str, str]]]:
+    step = max(1, size)
+    return [tasks[index:index + step] for index in range(0, len(tasks), step)]
+
+
+def _pool_workers() -> int:
+    return max(1, min(recommended_file_scan_workers(), os.cpu_count() or 1))
+
+
+def _shutdown_executor(executor, *, kill_processes: bool = False) -> None:
+    if kill_processes:
+        processes = getattr(executor, "_processes", None) or {}
+        for proc in list(processes.values()):
+            try:
+                if proc is not None and proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception:
+        pass
+
+
+def _parse_index_pool(file_tasks: list[tuple[str, str]], progress_callback, *, kind: str) -> tuple[dict, int, int, int]:
+    index = {
+        "version": 2,
+        "built_at": time.time(),
+        "classes": {},
+        "packages": {},
+        "strings": {},
+        "method_index": {},
+        "stats": {},
+    }
+    total_files = len(file_tasks)
+    chunks = _chunk_tasks(file_tasks, _POOL_CHUNK)
+    workers = _pool_workers()
+    max_in_flight = max(1, workers * 4)
+    kill_processes = kind == "process"
+    if kind == "process":
+        executor = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+    else:
+        executor = ThreadPoolExecutor(max_workers=workers)
+
+    pending: dict = {}
+    chunk_iter = iter(chunks)
+    files_done = 0
+    failed = 0
+    skipped = 0
+    total_methods = 0
+
+    def _submit_more() -> None:
+        while len(pending) < max_in_flight:
+            try:
+                chunk = next(chunk_iter)
+            except StopIteration:
+                return
+            pending[executor.submit(_parse_index_chunk, chunk)] = chunk
+
+    try:
+        _submit_more()
+        while pending:
+            check_cancelled()
+            finished, _not_done = wait(set(pending), timeout=_POOL_STALL_SEC, return_when=FIRST_COMPLETED)
+            if not finished:
+                skipped = sum(len(chunk) for chunk in pending.values()) + sum(len(chunk) for chunk in chunk_iter)
+                _shutdown_executor(executor, kill_processes=kill_processes)
+                pending.clear()
+                break
+            for future in finished:
+                chunk = pending.pop(future)
+                try:
+                    payload = future.result()
+                except ToolCancelled:
+                    raise
+                except Exception:
+                    if kind == "process":
+                        raise
+                    failed += len(chunk)
+                    continue
+                if not isinstance(payload, list):
+                    raise TypeError("index parse result is not a picklable list")
+                for data in payload:
+                    files_done += 1
+                    if not data:
+                        continue
+                    class_name = data["class_name"]
+                    index["classes"][class_name] = data["class_info"]
+                    for method_name, full_names in data["method_refs"].items():
+                        index["method_index"].setdefault(method_name, []).extend(full_names)
+                    for string_value, cls_list in data["string_refs"].items():
+                        index["strings"].setdefault(string_value, []).extend(cls_list)
+                    index["packages"].setdefault(data["package"], []).append(class_name)
+                    total_methods += data["method_count"]
+                if progress_callback and files_done % 50 == 0:
+                    progress_callback(files_done / max(total_files, 1) * 100, f"Indexing: {files_done}/{total_files}")
+            _submit_more()
+    except ToolCancelled:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    except Exception:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    else:
+        _shutdown_executor(executor, kill_processes=bool(pending))
+    return index, files_done, total_methods, failed + skipped
+
+
 def build_code_index(
     smali_dirs: list[Path],
     jadx_dir: Path | None = None,
     progress_callback=None,
+    *,
+    pool: str = "process",
 ) -> dict:
     """Build a comprehensive index of all classes/methods/strings.
 
@@ -60,70 +189,46 @@ def build_code_index(
     Returns:
         Index dict ready to be saved as JSON.
     """
-    index = {
-        "version": 2,
-        "built_at": time.time(),
-        "classes": {},        # class_name -> class_info
-        "packages": {},       # package_name -> [class_names]
-        "strings": {},        # string_value -> [class_names that use it]
-        "method_index": {},   # method_short_name -> [full_method_names]
-        "stats": {},
-    }
-
-    # Normalize to Path objects
     smali_dirs = [Path(sd) for sd in smali_dirs]
     if jadx_dir is not None:
         jadx_dir = Path(jadx_dir)
 
-    # Collect all smali file paths
-    file_tasks: list[tuple[Path, Path]] = []  # (fpath, base_dir)
+    file_tasks: list[tuple[str, str]] = []
     for sd in smali_dirs:
         if not sd.is_dir():
             continue
         for root, _, files in os.walk(sd):
+            check_cancelled()
             for fname in files:
                 if fname.endswith(".smali"):
-                    file_tasks.append((Path(root) / fname, sd))
+                    file_tasks.append((str(Path(root) / fname), str(sd)))
 
-    total_files = len(file_tasks)
-    files_done = [0]
-    total_methods = 0
-
-    # Parse files in parallel — each returns a partial result
-    def _index_worker(args: tuple[Path, Path]) -> dict | None:
-        fpath, base_dir = args
-        return _parse_smali_for_index(fpath, base_dir)
-
-    futures = {_INDEX_POOL.submit(_index_worker, task): task for task in file_tasks}
-    for future in as_completed(futures):
+    if not file_tasks:
+        index, files_done, total_methods, skipped_or_failed = {
+            "version": 2,
+            "built_at": time.time(),
+            "classes": {},
+            "packages": {},
+            "strings": {},
+            "method_index": {},
+            "stats": {},
+        }, 0, 0, 0
+    elif pool != "thread":
         try:
-            data = future.result(timeout=60)
-            if data is None:
-                continue
-
-            class_name = data["class_name"]
-            index["classes"][class_name] = data["class_info"]
-
-            # Merge method index
-            for method_name, full_names in data["method_refs"].items():
-                index["method_index"].setdefault(method_name, []).extend(full_names)
-
-            # Merge string index
-            for s, cls_list in data["string_refs"].items():
-                index["strings"].setdefault(s, []).extend(cls_list)
-
-            # Track packages
-            pkg = data["package"]
-            index["packages"].setdefault(pkg, []).append(class_name)
-
-            total_methods += data["method_count"]
-
-            files_done[0] += 1
-            if progress_callback and files_done[0] % 50 == 0:
-                pct = files_done[0] / max(total_files, 1) * 100
-                progress_callback(pct, f"Indexing: {files_done[0]}/{total_files}")
+            index, files_done, total_methods, skipped_or_failed = _parse_index_pool(
+                file_tasks, progress_callback, kind="process",
+            )
+        except ToolCancelled:
+            raise
         except Exception:
-            continue
+            _log.debug("process pool index parse failed; using threads", exc_info=True)
+            index, files_done, total_methods, skipped_or_failed = _parse_index_pool(
+                file_tasks, progress_callback, kind="thread",
+            )
+    else:
+        index, files_done, total_methods, skipped_or_failed = _parse_index_pool(
+            file_tasks, progress_callback, kind="thread",
+        )
 
     # Also index JADX Java files (just package + class names)
     jadx_classes = 0
@@ -147,12 +252,13 @@ def build_code_index(
             index["method_index"][name] = refs[:10]
 
     index["stats"] = {
-        "total_smali_files": files_done[0],
+        "total_smali_files": files_done,
         "total_classes": len(index["classes"]),
         "total_methods": total_methods,
         "total_packages": len(index["packages"]),
         "total_unique_strings": len(index["strings"]),
         "jadx_java_files": jadx_classes,
+        "failed_or_skipped_files": skipped_or_failed,
     }
 
     return index

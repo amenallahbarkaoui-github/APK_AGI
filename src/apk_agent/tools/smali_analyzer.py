@@ -549,6 +549,31 @@ def _trace_method_data_flow(method_block: dict) -> dict:
     }
 
 
+_LATE_SMALI_PREFIXES = ("android/", "androidx/", "kotlin/", "kotlinx/", "com/google/")
+_PRUNE_DIR_NAMES = {".git", "__pycache__", "original", "build"}
+
+
+def _ordered_smali_files(smali_dir: Path) -> list[Path]:
+    """One walk. App packages come before framework prefixes. Junk dirs are pruned."""
+    from apk_agent.progress import check_cancelled
+
+    app_files: list[Path] = []
+    late_files: list[Path] = []
+    for root, dirs, files in os.walk(smali_dir):
+        check_cancelled()
+        dirs[:] = [name for name in dirs if name not in _PRUNE_DIR_NAMES]
+        for fname in files:
+            if not fname.endswith(".smali"):
+                continue
+            path = Path(root) / fname
+            rel = path.relative_to(smali_dir).as_posix().lower()
+            if rel.startswith(_LATE_SMALI_PREFIXES):
+                late_files.append(path)
+            else:
+                app_files.append(path)
+    return app_files + late_files
+
+
 def scan_smali_directory(
     smali_dir: str | Path,
     max_files: int = 500,
@@ -557,7 +582,7 @@ def scan_smali_directory(
 
     Returns: class_count, method_count, crypto_summary, interesting_classes.
     """
-    from apk_agent.progress import report_progress
+    from apk_agent.progress import check_cancelled, report_progress
 
     smali_dir = Path(smali_dir)
     if not smali_dir.is_dir():
@@ -570,56 +595,51 @@ def scan_smali_directory(
     files_scanned: int = 0
     obfuscated_classes: int = 0
 
-    # Count total files first for accurate progress
-    total_smali = 0
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if fname.endswith(".smali"):
-                total_smali += 1
-    total_to_scan = min(total_smali, max_files)
+    ordered = _ordered_smali_files(smali_dir)
+    total_files = len(ordered)
+    total_to_scan = min(total_files, max_files)
+    stop = False
 
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if not fname.endswith(".smali"):
-                continue
-            if files_scanned >= max_files:
-                break
+    for fpath in ordered:
+        check_cancelled()
+        if stop or files_scanned >= max_files:
+            stop = True
+            break
 
-            fpath = Path(root) / fname
-            files_scanned += 1
+        files_scanned += 1
 
-            # Report progress every 10 files
-            if files_scanned % 10 == 0 or files_scanned == total_to_scan:
-                pct = (files_scanned / total_to_scan * 100) if total_to_scan > 0 else 50
-                report_progress(pct, f"{files_scanned}/{total_to_scan} smali files scanned")
+        # Report progress every 10 files
+        if files_scanned % 10 == 0 or files_scanned == total_to_scan:
+            pct = (files_scanned / total_to_scan * 100) if total_to_scan > 0 else 50
+            report_progress(pct, f"{files_scanned}/{total_to_scan} smali files scanned")
 
-            text = fpath.read_text(encoding="utf-8", errors="replace")
+        text = fpath.read_text(encoding="utf-8", errors="replace")
 
-            class_count += 1
-            method_count += len(re.findall(r"^\.method\s", text, re.MULTILINE))
+        class_count += 1
+        method_count += len(re.findall(r"^\.method\s", text, re.MULTILINE))
 
-            # Check crypto patterns
-            file_hits = []
-            for pattern_name, regex in _CRYPTO_PATTERNS.items():
-                matches = regex.findall(text)
-                if matches:
-                    all_crypto[pattern_name] = all_crypto.get(pattern_name, 0) + len(matches)
-                    file_hits.append(pattern_name)
+        # Check crypto patterns
+        file_hits = []
+        for pattern_name, regex in _CRYPTO_PATTERNS.items():
+            matches = regex.findall(text)
+            if matches:
+                all_crypto[pattern_name] = all_crypto.get(pattern_name, 0) + len(matches)
+                file_hits.append(pattern_name)
 
-            # Track obfuscation indicators
-            class_match = re.search(r"^\.class\s+.*\s+(L[\w/$]+;)", text, re.MULTILINE)
-            cname = class_match.group(1) if class_match else fname
-            cn_last = cname.strip("L;").split("/")[-1]
-            if len(cn_last) <= 2 and cn_last.isalpha():
-                obfuscated_classes += 1
+        # Track obfuscation indicators
+        class_match = re.search(r"^\.class\s+.*\s+(L[\w/$]+;)", text, re.MULTILINE)
+        cname = class_match.group(1) if class_match else fpath.name
+        cn_last = cname.strip("L;").split("/")[-1]
+        if len(cn_last) <= 2 and cn_last.isalpha():
+            obfuscated_classes += 1
 
-            # Track "interesting" files
-            if file_hits:
-                rel = str(fpath.relative_to(smali_dir))
-                interesting.append({
-                    "file": rel,
-                    "findings": file_hits,
-                })
+        # Track "interesting" files
+        if file_hits:
+            rel = str(fpath.relative_to(smali_dir))
+            interesting.append({
+                "file": rel,
+                "findings": file_hits,
+            })
 
     obfuscation_pct = int(obfuscated_classes / max(class_count, 1) * 100)
     obfuscation_level = "none"
@@ -633,6 +653,8 @@ def scan_smali_directory(
     return {
         "success": True,
         "files_scanned": files_scanned,
+        "total_files": total_files,
+        "truncated": files_scanned < total_files,
         "class_count": class_count,
         "method_count": method_count,
         "obfuscation": {
@@ -658,14 +680,22 @@ def find_string_decryption(
     if not smali_dir.is_dir():
         return {"success": False, "error": f"Directory not found: {smali_dir}"}
 
+    from apk_agent.progress import check_cancelled
+
     findings: list[dict] = []
     files_scanned = 0
+    stop = False
 
-    for root, _, files in os.walk(smali_dir):
+    for root, dirs, files in os.walk(smali_dir):
+        check_cancelled()
+        if stop:
+            break
+        dirs[:] = [name for name in dirs if name not in _PRUNE_DIR_NAMES]
         for fname in files:
             if not fname.endswith(".smali"):
                 continue
             if files_scanned >= max_files:
+                stop = True
                 break
 
             fpath = Path(root) / fname
@@ -711,9 +741,13 @@ def find_method_calls(
     if not smali_dir.is_dir():
         return {"success": False, "error": f"Directory not found: {smali_dir}"}
 
+    from apk_agent.progress import check_cancelled
+
     results: list[dict] = []
 
-    for root, _, files in os.walk(smali_dir):
+    for root, dirs, files in os.walk(smali_dir):
+        check_cancelled()
+        dirs[:] = [name for name in dirs if name not in _PRUNE_DIR_NAMES]
         for fname in files:
             if not fname.endswith(".smali"):
                 continue

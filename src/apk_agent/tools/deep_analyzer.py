@@ -359,12 +359,36 @@ _PROTECTION_PATTERNS = {
 }
 
 
+_LATE_SMALI_PREFIXES = ("android/", "androidx/", "kotlin/", "kotlinx/", "com/google/")
+_PRUNE_DIR_NAMES = {".git", "__pycache__", "original", "build"}
+
+
+def _ordered_smali_files(smali_dir: Path) -> list[Path]:
+    from apk_agent.progress import check_cancelled
+
+    app_files: list[Path] = []
+    late_files: list[Path] = []
+    for root, dirs, files in os.walk(smali_dir):
+        check_cancelled()
+        dirs[:] = [name for name in dirs if name not in _PRUNE_DIR_NAMES]
+        for fname in files:
+            if not fname.endswith(".smali"):
+                continue
+            path = Path(root) / fname
+            rel = path.relative_to(smali_dir).as_posix().lower()
+            if rel.startswith(_LATE_SMALI_PREFIXES):
+                late_files.append(path)
+            else:
+                app_files.append(path)
+    return app_files + late_files
+
+
 def detect_protections(smali_dir: str | Path, max_files: int = 800) -> dict:
     """Scan for all protection mechanisms, obfuscation, and security patterns.
 
     Returns categorized results with file locations and severity.
     """
-    from apk_agent.progress import report_progress
+    from apk_agent.progress import check_cancelled, report_progress
 
     smali_dir = Path(smali_dir)
     if not smali_dir.is_dir():
@@ -376,44 +400,38 @@ def detect_protections(smali_dir: str | Path, max_files: int = 800) -> dict:
         for cat, info in _PROTECTION_PATTERNS.items()
     }
     files_scanned = 0
+    ordered = _ordered_smali_files(smali_dir)
+    total_files = len(ordered)
+    total_to_scan = min(total_files, max_files)
+    stop = False
 
-    # Count total files for progress
-    total_smali = 0
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if fname.endswith(".smali"):
-                total_smali += 1
-    total_to_scan = min(total_smali, max_files)
+    for fpath in ordered:
+        check_cancelled()
+        if stop or files_scanned >= max_files:
+            stop = True
+            break
+        files_scanned += 1
 
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if not fname.endswith(".smali"):
-                continue
-            if files_scanned >= max_files:
-                break
-            files_scanned += 1
+        # Report progress every 15 files
+        if files_scanned % 15 == 0 or files_scanned == total_to_scan:
+            pct = (files_scanned / total_to_scan * 100) if total_to_scan > 0 else 50
+            total_hits = sum(len(v) for v in findings.values())
+            report_progress(pct, f"{files_scanned}/{total_to_scan} files | {total_hits} protections found")
 
-            # Report progress every 15 files
-            if files_scanned % 15 == 0 or files_scanned == total_to_scan:
-                pct = (files_scanned / total_to_scan * 100) if total_to_scan > 0 else 50
-                total_hits = sum(len(v) for v in findings.values())
-                report_progress(pct, f"{files_scanned}/{total_to_scan} files | {total_hits} protections found")
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        rel = str(fpath.relative_to(smali_dir))
 
-            fpath = Path(root) / fname
-            text = fpath.read_text(encoding="utf-8", errors="replace")
-            rel = str(fpath.relative_to(smali_dir))
-
-            for cat, regexes in compiled.items():
-                for regex in regexes:
-                    for m in regex.finditer(text):
-                        # Find line number
-                        line_num = text[:m.start()].count("\n") + 1
-                        findings[cat].append({
-                            "file": rel,
-                            "line": line_num,
-                            "match": m.group(0)[:80],
-                            "pattern": regex.pattern[:60],
-                        })
+        for cat, regexes in compiled.items():
+            for regex in regexes:
+                for m in regex.finditer(text):
+                    # Find line number
+                    line_num = text[:m.start()].count("\n") + 1
+                    findings[cat].append({
+                        "file": rel,
+                        "line": line_num,
+                        "match": m.group(0)[:80],
+                        "pattern": regex.pattern[:60],
+                    })
 
     # Build summary
     summary = {}
@@ -436,6 +454,8 @@ def detect_protections(smali_dir: str | Path, max_files: int = 800) -> dict:
     return {
         "success": True,
         "files_scanned": files_scanned,
+        "total_files": total_files,
+        "truncated": files_scanned < total_files,
         "total_findings": total_findings,
         "categories_found": len(summary),
         "findings": summary,
@@ -461,63 +481,57 @@ def trace_call_chain(
     if not smali_dir.is_dir():
         return {"success": False, "error": f"Directory not found: {smali_dir}"}
 
-    from apk_agent.progress import report_progress
+    from apk_agent.progress import check_cancelled, report_progress
 
     # Index: method -> list of callers
     call_index: dict[str, list[dict]] = defaultdict(list)
     method_to_class: dict[str, str] = {}
     files_scanned = 0
+    ordered = _ordered_smali_files(smali_dir)
+    total_files = len(ordered)
+    total_to_scan = min(total_files, max_files)
+    stop = False
 
-    # Count total for progress
-    total_smali = 0
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if fname.endswith(".smali"):
-                total_smali += 1
-    total_to_scan = min(total_smali, max_files)
+    for fpath in ordered:
+        check_cancelled()
+        if stop or files_scanned >= max_files:
+            stop = True
+            break
+        files_scanned += 1
 
-    for root, _, files in os.walk(smali_dir):
-        for fname in files:
-            if not fname.endswith(".smali"):
-                continue
-            if files_scanned >= max_files:
-                break
-            files_scanned += 1
+        if files_scanned % 20 == 0 or files_scanned == total_to_scan:
+            pct = (files_scanned / total_to_scan * 80) if total_to_scan > 0 else 40
+            report_progress(pct, f"Indexing {files_scanned}/{total_to_scan} files for call graph")
 
-            if files_scanned % 20 == 0 or files_scanned == total_to_scan:
-                pct = (files_scanned / total_to_scan * 80) if total_to_scan > 0 else 40
-                report_progress(pct, f"Indexing {files_scanned}/{total_to_scan} files for call graph")
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        rel = str(fpath.relative_to(smali_dir))
 
-            fpath = Path(root) / fname
-            text = fpath.read_text(encoding="utf-8", errors="replace")
-            lines = text.splitlines()
-            rel = str(fpath.relative_to(smali_dir))
+        # Get class name
+        class_match = re.search(r'^\.class\s+.*\s+(L[\w/$]+;)', text, re.MULTILINE)
+        class_name = class_match.group(1) if class_match else rel
 
-            # Get class name
-            class_match = re.search(r'^\.class\s+.*\s+(L[\w/$]+;)', text, re.MULTILINE)
-            class_name = class_match.group(1) if class_match else rel
-
-            # Find current method context
-            current_method = ""
-            for i, line in enumerate(lines):
-                stripped = line.strip()
-                if stripped.startswith(".method"):
-                    m = re.search(r'([\w<>$]+)\(', stripped)
-                    current_method = m.group(1) if m else ""
-                elif stripped == ".end method":
-                    current_method = ""
-                elif stripped.startswith("invoke-") and current_method:
-                    # Extract called method
-                    m = re.search(r'(L[\w/$]+;)->([\w<>$]+)\(', stripped)
-                    if m:
-                        callee = f"{m.group(1)}->{m.group(2)}"
-                        caller_full = f"{class_name}->{current_method}"
-                        call_index[callee].append({
-                            "caller": caller_full,
-                            "file": rel,
-                            "line": i + 1,
-                        })
-                        method_to_class[caller_full] = class_name
+        # Find current method context
+        current_method = ""
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith(".method"):
+                m = re.search(r'([\w<>$]+)\(', stripped)
+                current_method = m.group(1) if m else ""
+            elif stripped == ".end method":
+                current_method = ""
+            elif stripped.startswith("invoke-") and current_method:
+                # Extract called method
+                m = re.search(r'(L[\w/$]+;)->([\w<>$]+)\(', stripped)
+                if m:
+                    callee = f"{m.group(1)}->{m.group(2)}"
+                    caller_full = f"{class_name}->{current_method}"
+                    call_index[callee].append({
+                        "caller": caller_full,
+                        "file": rel,
+                        "line": i + 1,
+                    })
+                    method_to_class[caller_full] = class_name
 
     # Trace backwards from target
     chain: list[dict] = []
@@ -552,6 +566,8 @@ def trace_call_chain(
         "target": target_method,
         "depth_searched": depth,
         "files_scanned": files_scanned,
+        "total_files": total_files,
+        "truncated": files_scanned < total_files,
         "chain_length": len(chain),
         "call_chain": chain[:100],
     }

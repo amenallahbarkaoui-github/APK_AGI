@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Callable
@@ -191,23 +192,175 @@ progress_manager = ProgressManager()
 # Thread-local storage for current running task ID
 _thread_local = threading.local()
 
+# Task id is copied into the tool worker via contextvars.copy_context().
+_current_task_id: ContextVar[str | None] = ContextVar("apk_agent_current_task_id", default=None)
 
-def set_current_task(task_id: str) -> None:
-    """Set the current task ID for this thread (called by _safe_call)."""
+_cancel_lock = threading.Lock()
+_cancelled_tasks: set[str] = set()
+_stale_tasks: set[str] = set()
+_worker_finished_at: dict[str, float] = {}
+_orphans: dict[str, dict] = {}
+
+_ORPHAN_RESTART_GRACE_SEC = 300
+_FINISHED_TASK_TTL_SEC = 60
+
+
+class ToolCancelled(Exception):
+    """Raised when the current tool task was cancelled or has gone stale."""
+
+    def __init__(self, task_id: str | None = None):
+        self.task_id = task_id
+        super().__init__(task_id or "tool cancelled")
+
+
+def set_current_task(task_id: str | None) -> None:
+    """Set the current task ID for this context (called by _safe_call)."""
+    _current_task_id.set(task_id)
     _thread_local.current_task_id = task_id
 
 
 def get_current_task() -> str | None:
-    """Get the current task ID for this thread."""
+    """Get the current task ID for this context."""
+    task_id = _current_task_id.get()
+    if task_id:
+        return task_id
     return getattr(_thread_local, "current_task_id", None)
+
+
+def cancel_task(task_id: str) -> None:
+    """Mark a task cancelled and stale so the worker stops at the next check."""
+    if not task_id:
+        return
+    with _cancel_lock:
+        _cancelled_tasks.add(task_id)
+        _stale_tasks.add(task_id)
+
+
+def mark_task_stale(task_id: str) -> None:
+    """Ignore late progress from a task that has already timed out."""
+    cancel_task(task_id)
+
+
+def check_cancelled() -> None:
+    """Raise ToolCancelled if the current task was cancelled or marked stale."""
+    task_id = get_current_task()
+    if not task_id:
+        return
+    with _cancel_lock:
+        cancelled = task_id in _cancelled_tasks or task_id in _stale_tasks
+    if cancelled:
+        raise ToolCancelled(task_id)
 
 
 def report_progress(pct: float, detail: str = "") -> None:
     """Convenience: report progress on the current thread's task.
 
     Called from within tool functions (e.g. scan_smali_directory)
-    to provide intermediate progress updates.
+    to provide intermediate progress updates. Stale updates are ignored.
     """
     task_id = get_current_task()
     if task_id:
+        with _cancel_lock:
+            stale = task_id in _stale_tasks
+        if stale:
+            check_cancelled()
+            return
+    check_cancelled()
+    if task_id:
         progress_manager.update_task(task_id, progress_pct=pct, detail=detail)
+
+
+def _prune_finished_locked(now: float) -> None:
+    expired = [
+        task_id
+        for task_id, finished_at in _worker_finished_at.items()
+        if now - finished_at > _FINISHED_TASK_TTL_SEC and task_id not in _orphans
+    ]
+    for task_id in expired:
+        _worker_finished_at.pop(task_id, None)
+        _cancelled_tasks.discard(task_id)
+        _stale_tasks.discard(task_id)
+
+
+def finish_worker(task_id: str) -> None:
+    """Drop a finished worker from the orphan registry."""
+    if not task_id:
+        return
+    with _cancel_lock:
+        now = time.time()
+        _worker_finished_at[task_id] = now
+        _orphans.pop(task_id, None)
+        _cancelled_tasks.discard(task_id)
+        _stale_tasks.discard(task_id)
+        _prune_finished_locked(now)
+
+
+def register_orphan(
+    task_id: str,
+    tool_name: str,
+    started_at: float,
+    thread: threading.Thread | None,
+    timeout_sec: float | None = None,
+) -> bool:
+    """Track a thread that outlived its timeout. Returns False if it already exited."""
+    if not task_id:
+        return False
+    with _cancel_lock:
+        if task_id in _worker_finished_at:
+            return False
+        if thread is not None and not thread.is_alive():
+            return False
+        _orphans[task_id] = {
+            "task_id": task_id,
+            "name": tool_name,
+            "started_at": started_at,
+            "thread": thread,
+            "timeout_sec": timeout_sec,
+        }
+        return True
+
+
+def _orphan_alive(info: dict) -> bool:
+    thread = info.get("thread")
+    if thread is None:
+        return True
+    return bool(thread.is_alive())
+
+
+def blocking_orphan(tool_name: str) -> dict | None:
+    """Return a live orphan record for this tool name, if one is still running."""
+    with _cancel_lock:
+        dead = [task_id for task_id, info in _orphans.items() if not _orphan_alive(info)]
+        for task_id in dead:
+            _orphans.pop(task_id, None)
+        for info in _orphans.values():
+            if info.get("name") == tool_name and _orphan_alive(info):
+                return {
+                    "task_id": info.get("task_id"),
+                    "name": info.get("name"),
+                    "started_at": info.get("started_at"),
+                    "timeout_sec": info.get("timeout_sec"),
+                }
+    return None
+
+
+def list_orphans() -> list[str]:
+    """Names of tool threads that are still running after their timeout.
+
+    A tool that is still alive after its timeout plus 5 minutes is labeled so
+    the caller can tell the user a restart is the only way to free it.
+    """
+    now = time.time()
+    names: list[str] = []
+    with _cancel_lock:
+        dead = [task_id for task_id, info in _orphans.items() if not _orphan_alive(info)]
+        for task_id in dead:
+            _orphans.pop(task_id, None)
+        for info in _orphans.values():
+            name = str(info.get("name") or "tool")
+            timeout_sec = info.get("timeout_sec") or 0
+            started_at = float(info.get("started_at") or now)
+            if timeout_sec and (now - started_at) > (float(timeout_sec) + _ORPHAN_RESTART_GRACE_SEC):
+                name = f"{name} (restart is the only way to free it)"
+            names.append(name)
+    return names
