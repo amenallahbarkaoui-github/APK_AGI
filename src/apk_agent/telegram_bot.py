@@ -29,6 +29,7 @@ from apk_agent.config import AppConfig
 from apk_agent.parallelism import build_langgraph_run_config
 from apk_agent.session import (
     SessionMeta,
+    clear_active_session,
     get_sqlite_checkpointer,
     load_active_session,
     load_session_meta,
@@ -49,10 +50,65 @@ _MAX_SENDABLE_DOCUMENT_BYTES = 49 * 1024 * 1024
 _MAX_STATUS_EVENTS = 8
 _STATUS_TEXT_LIMIT = 3900
 _OUTBOUND_DEDUPE_WINDOW_SEC = 6.0
+_OUTBOUND_MIN_GAP_SEC = 1.0
+_HEARTBEAT_EDIT_SEC = 5.0
+_TYPING_INTERVAL_SEC = 4.0
+_STREAM_WINERROR_ATTEMPTS = 20
+_STREAM_WINERROR_BUDGET_SEC = 30.0
+_STREAM_TRANSIENT_ATTEMPTS = 3
+_TELEGRAM_429_RETRIES = 3
+_GRAPH_CONFIG_FIELDS = (
+    "api_key",
+    "api_base_url",
+    "model_name",
+    "context_window",
+    "max_apk_size_mb",
+    "llm_connect_timeout_sec",
+    "llm_read_timeout_sec",
+    "llm_write_timeout_sec",
+    "llm_streaming",
+    "llm_first_token_timeout_sec",
+    "llm_stream_idle_timeout_sec",
+    "llm_total_deadline_sec",
+    "llm_call_deadline_sec",
+    "llm_max_retries",
+    "llm_max_output_tokens",
+    "llm_enable_thinking",
+    "llm_inject_reasoning_content",
+)
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_command(text: str) -> tuple[str, str]:
+    raw = str(text or "").strip()
+    cmd, _, arg = raw.partition(" ")
+    cmd = cmd.strip()
+    if cmd.startswith("/") and "@" in cmd:
+        cmd = cmd.split("@", 1)[0]
+    return cmd.lower(), arg.strip()
+
+
+def _interpret_mode_choice(text: str) -> str | None:
+    cmd, arg = _normalize_command(text)
+    if cmd.startswith("/"):
+        combined = f"{cmd} {arg}".strip().lower()
+    else:
+        combined = str(text or "").strip().lower()
+    if combined in {"auto", "auto on", "/auto", "/auto on", "1"}:
+        return "auto"
+    if combined in {"human", "human on", "/human", "/human on", "2"}:
+        return "human"
+    return None
+
+
+def _is_winerror_32(exc: BaseException) -> bool:
+    if getattr(exc, "winerror", 0) == 32:
+        return True
+    text = str(exc).lower()
+    return "winerror 32" in text or "sharing violation" in text
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -246,6 +302,7 @@ class TelegramChatState:
     patches_count: int = 0
     current_phase: str = ""
     last_tool_name: str = ""
+    block_autolink: bool = False
     # Token tracking
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -308,6 +365,7 @@ class TelegramStateStore:
                 patches_count=int(raw.get("patches_count", 0) or 0),
                 current_phase=str(raw.get("current_phase", "") or ""),
                 last_tool_name=str(raw.get("last_tool_name", "") or ""),
+                block_autolink=bool(raw.get("block_autolink", False)),
                 prompt_tokens=int(raw.get("prompt_tokens", 0) or 0),
                 completion_tokens=int(raw.get("completion_tokens", 0) or 0),
                 cached_tokens=int(raw.get("cached_tokens", 0) or 0),
@@ -328,33 +386,124 @@ class TelegramApi:
         self._poll_timeout_sec = poll_timeout_sec
         self._client = httpx.Client(timeout=httpx.Timeout(20.0, read=max(60.0, poll_timeout_sec + 10.0)))
         self._base_url = f"https://api.telegram.org/bot{token}"
+        self._send_lock = threading.Lock()
+        self._chat_locks: dict[int, threading.Lock] = {}
+        self._next_send_at: dict[int, float] = {}
 
     def close(self) -> None:
         self._client.close()
 
-    def _request(self, method: str, *, json_body: dict[str, Any] | None = None, data: dict[str, Any] | None = None, files: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
-        response = self._client.post(
-            f"{self._base_url}/{method}",
-            json=json_body,
-            data=data,
-            files=files,
-            timeout=timeout,
-        )
-        payload: dict[str, Any] | None
+    def _chat_id_from_payload(self, json_body: dict[str, Any] | None, data: dict[str, Any] | None) -> int | None:
+        raw = None
+        if isinstance(json_body, dict) and "chat_id" in json_body:
+            raw = json_body.get("chat_id")
+        elif isinstance(data, dict) and "chat_id" in data:
+            raw = data.get("chat_id")
+        if raw is None:
+            return None
         try:
-            payload = response.json()
-        except ValueError:
-            payload = None
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
 
-        if payload is not None:
-            if response.is_error or not payload.get("ok"):
-                error_code = payload.get("error_code", response.status_code)
-                description = payload.get("description") or response.reason_phrase or f"Telegram API error in {method}"
-                raise RuntimeError(f"Telegram API {method} failed ({error_code}): {description}")
-            return payload.get("result")
+    def _chat_send_lock(self, chat_id: int) -> threading.Lock:
+        with self._send_lock:
+            lock = self._chat_locks.get(chat_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._chat_locks[chat_id] = lock
+            return lock
 
-        response.raise_for_status()
-        raise RuntimeError(f"Telegram API {method} returned a non-JSON response.")
+    def _acquire_chat_send(self, chat_id: int | None) -> threading.Lock | None:
+        if chat_id is None:
+            return None
+        lock = self._chat_send_lock(chat_id)
+        lock.acquire()
+        now = time.monotonic()
+        delay = self._next_send_at.get(chat_id, now) - now
+        if delay > 0:
+            time.sleep(delay)
+        return lock
+
+    def _release_chat_send(self, chat_id: int | None, lock: threading.Lock | None) -> None:
+        if lock is None:
+            return
+        try:
+            if chat_id is not None:
+                self._next_send_at[chat_id] = time.monotonic() + _OUTBOUND_MIN_GAP_SEC
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _retry_after_seconds(payload: dict[str, Any] | None) -> float:
+        raw = None
+        if isinstance(payload, dict):
+            params = payload.get("parameters") or {}
+            if isinstance(params, dict):
+                raw = params.get("retry_after")
+        if raw is None:
+            raw = 1
+        try:
+            delay = float(raw)
+        except (TypeError, ValueError):
+            delay = 1.0
+        if delay < 0:
+            delay = 0.0
+        return min(delay, 60.0)
+
+    def _request(self, method: str, *, json_body: dict[str, Any] | None = None, data: dict[str, Any] | None = None, files: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
+        chat_id = self._chat_id_from_payload(json_body, data)
+        pace_lock = self._acquire_chat_send(chat_id)
+        try:
+            retries = 0
+            while True:
+                response = self._client.post(
+                    f"{self._base_url}/{method}",
+                    json=json_body,
+                    data=data,
+                    files=files,
+                    timeout=timeout,
+                )
+                payload: dict[str, Any] | None
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+
+                error_code = None
+                if isinstance(payload, dict) and (response.is_error or not payload.get("ok")):
+                    error_code = payload.get("error_code", response.status_code)
+                elif response.is_error:
+                    error_code = response.status_code
+                try:
+                    code = int(error_code) if error_code is not None else None
+                except (TypeError, ValueError):
+                    code = None
+
+                if code == 429 and retries < _TELEGRAM_429_RETRIES:
+                    delay = self._retry_after_seconds(payload if isinstance(payload, dict) else None)
+                    retries += 1
+                    logger.warning(
+                        "Telegram API %s rate limited — sleeping %.1fs (retry %d/%d)",
+                        method,
+                        delay,
+                        retries,
+                        _TELEGRAM_429_RETRIES,
+                    )
+                    time.sleep(delay)
+                    continue
+
+                if isinstance(payload, dict):
+                    if response.is_error or not payload.get("ok"):
+                        description = payload.get("description") or response.reason_phrase or f"Telegram API error in {method}"
+                        failed_code = payload.get("error_code", response.status_code)
+                        raise RuntimeError(f"Telegram API {method} failed ({failed_code}): {description}")
+                    return payload.get("result")
+
+                response.raise_for_status()
+                raise RuntimeError(f"Telegram API {method} returned a non-JSON response.")
+        finally:
+            self._release_chat_send(chat_id, pace_lock)
 
     def get_me(self) -> dict[str, Any]:
         return self._request("getMe", json_body={})
@@ -511,6 +660,10 @@ def _phase_icon(headline: str) -> str:
         return "🚀"
     if "nudge" in h:
         return "💡"
+    if "generat" in h or "token" in h or h.startswith("model"):
+        return "✨"
+    if "stop" in h:
+        return "⏹️"
     if "busy" in h:
         return "⏳"
     if "setting" in h or "updated" in h:
@@ -622,6 +775,16 @@ class TelegramBotService:
         self._status_lock = threading.Lock()
         self._recent_messages: dict[tuple[int, str], float] = {}
         self._process_lock: TelegramProcessLock | None = None
+        self._cancel_event = threading.Event()
+        self._worker_running = False
+        self._worker_thread: threading.Thread | None = None
+        self._turn_generation = 0
+        self._live_states: dict[int, TelegramChatState] = {}
+        self._graph_cache: dict[str, tuple[Any, ...]] = {}
+        self._stream_tokens = 0
+        self._stream_preview = ""
+        self._heartbeat_stop: threading.Event | None = None
+        self._heartbeat_thread: threading.Thread | None = None
 
     def _load_chat_state(self, chat_id: int) -> TelegramChatState:
         state = self.state_store.get_chat(chat_id, True)
@@ -630,6 +793,9 @@ class TelegramBotService:
     def _recover_stale_busy_state(self, chat_id: int, state: TelegramChatState) -> TelegramChatState:
         """Clear persisted busy state when no Telegram worker actually owns it anymore."""
         if not state.busy:
+            return state
+
+        if self._worker_running and self.active_chat_id == chat_id:
             return state
 
         # If this process is still actively serving this chat, keep the busy flag.
@@ -771,7 +937,7 @@ class TelegramBotService:
             if detail_lines:
                 lines.append("")
                 lines.append("📝 Detail:")
-                for raw_line in detail_lines[:4]:
+                for raw_line in detail_lines[:6]:
                     raw_line = raw_line.strip()
                     if raw_line:
                         lines.append(f"  • {_shorten(raw_line, max_chars=240)}")
@@ -807,6 +973,9 @@ class TelegramBotService:
         force_new: bool = False,
     ) -> None:
         with self._status_lock:
+            generation = getattr(state, "_generation", None)
+            if generation is not None and generation != self._turn_generation:
+                return
             if extra_events:
                 for event in extra_events:
                     self._append_status_event(state, event)
@@ -830,16 +999,22 @@ class TelegramBotService:
                     state.status_message_id = 0
 
             if not state.status_message_id or force_new:
-                result = self._send_message(
-                    chat_id,
-                    status_text,
-                    dedupe_key=f"status:{chat_id}:{hashlib.sha1(status_text.encode('utf-8')).hexdigest()}",
-                    force=True,
-                    disable_notification=True,
-                )
+                try:
+                    result = self._send_message(
+                        chat_id,
+                        status_text,
+                        dedupe_key=f"status:{chat_id}:{hashlib.sha1(status_text.encode('utf-8')).hexdigest()}",
+                        force=True,
+                        disable_notification=True,
+                    )
+                except Exception as exc:
+                    logger.debug("Status send failed for chat %s: %s", chat_id, exc)
+                    result = None
                 if result and result.get("message_id"):
                     state.status_message_id = int(result["message_id"])
 
+            if getattr(state, "_generation", None) not in (None, self._turn_generation):
+                return
             state.status_text = status_text
             self.state_store.save_chat(chat_id, state)
 
@@ -944,10 +1119,555 @@ class TelegramBotService:
         else:
             self._handle_text(chat_id, text)
 
+    def _graph_cache_key(self, project: Project) -> tuple[Any, ...]:
+        cfg = self.config
+        values = tuple(getattr(cfg, name, None) for name in _GRAPH_CONFIG_FIELDS)
+        return (str(getattr(project, "id", "")), str(getattr(project, "workspace_path", "")), values)
+
+    def _close_checkpointer(self, checkpointer: Any) -> None:
+        if checkpointer is None:
+            return
+        close = getattr(checkpointer, "close", None)
+        if callable(close):
+            try:
+                close()
+                return
+            except Exception:
+                logger.debug("checkpointer close failed", exc_info=True)
+        conn = getattr(checkpointer, "conn", None)
+        close_conn = getattr(conn, "close", None)
+        if callable(close_conn):
+            try:
+                close_conn()
+            except Exception:
+                logger.debug("checkpointer conn close failed", exc_info=True)
+
+    def _drop_graph_cache(self) -> None:
+        for _project_id, entry in list(self._graph_cache.items()):
+            if len(entry) >= 3:
+                self._close_checkpointer(entry[2])
+        self._graph_cache.clear()
+
+    def _get_cached_graph(self, project: Project):
+        key = self._graph_cache_key(project)
+        cached = self._graph_cache.get(str(project.id))
+        if cached and cached[0] == key:
+            from apk_agent.agent.tools_def import set_tool_context
+            set_tool_context(self.config, project)
+            return cached[1], cached[2]
+        self._drop_graph_cache()
+        from apk_agent.agent.graph import build_graph
+        checkpointer = get_sqlite_checkpointer(project.workspace_path)
+        graph, checkpointer = build_graph(self.config, project, checkpointer=checkpointer)
+        self._graph_cache[str(project.id)] = (key, graph, checkpointer)
+        return graph, checkpointer
+
+    def _on_stream_chunk(self, tokens: int, text_delta: str = "") -> None:
+        try:
+            self._stream_tokens = max(0, int(tokens or 0))
+        except (TypeError, ValueError):
+            return
+        if text_delta:
+            self._stream_preview = (self._stream_preview + str(text_delta))[-60:]
+
+    def _bind_on_chunk(self, graph_mod: Any) -> None:
+        for name in ("set_on_chunk", "set_stream_chunk_hook", "set_chunk_hook"):
+            setter = getattr(graph_mod, name, None)
+            if callable(setter):
+                try:
+                    setter(self._on_stream_chunk)
+                except Exception:
+                    logger.debug("on_chunk setter failed", exc_info=True)
+                return
+        for name in ("on_chunk", "_on_chunk", "_stream_chunk_hook"):
+            if not hasattr(graph_mod, name):
+                continue
+            current = getattr(graph_mod, name, None)
+            if current is None or callable(current):
+                try:
+                    setattr(graph_mod, name, self._on_stream_chunk)
+                except Exception:
+                    logger.debug("on_chunk assign failed", exc_info=True)
+                return
+
+    def _bind_turn_controls(self) -> threading.Event:
+        event = self._cancel_event
+        graph_mod = None
+        try:
+            import apk_agent.agent.graph as graph_mod
+        except Exception:
+            graph_mod = None
+        if graph_mod is not None:
+            for name in ("session_cancel_event", "_session_cancel", "cancel_event"):
+                found = getattr(graph_mod, name, None)
+                if isinstance(found, threading.Event):
+                    event = found
+                    break
+            setter = getattr(graph_mod, "set_session_cancel_event", None)
+            if not callable(setter):
+                setter = getattr(graph_mod, "set_cancel_event", None)
+            if callable(setter):
+                try:
+                    setter(event)
+                except Exception:
+                    logger.debug("session cancel setter failed", exc_info=True)
+            self._bind_on_chunk(graph_mod)
+        event.clear()
+        self._cancel_event = event
+        self._stream_tokens = 0
+        self._stream_preview = ""
+        return event
+
+    def _abort_active_llm(self) -> None:
+        try:
+            from apk_agent.llm import provider as provider_mod
+            import apk_agent.agent.graph as graph_mod
+        except Exception:
+            return
+        abort = getattr(provider_mod, "abort_llm", None)
+        if not callable(abort):
+            return
+        llm = getattr(graph_mod, "_raw_llm", None)
+        if llm is None:
+            bound = getattr(graph_mod, "_llm_with_tools", None)
+            llm = getattr(bound, "bound", None) if bound is not None else None
+            if llm is None:
+                llm = bound
+        if llm is None:
+            return
+        try:
+            abort(llm)
+        except Exception:
+            logger.debug("abort_llm failed", exc_info=True)
+
+    def _cancel_active_tools(self) -> None:
+        try:
+            from apk_agent import progress as progress_mod
+        except Exception:
+            return
+        cancel = getattr(progress_mod, "cancel_task", None)
+        manager = getattr(progress_mod, "progress_manager", None)
+        if not callable(cancel) or manager is None:
+            return
+        getter = getattr(manager, "get_active_tasks", None)
+        if not callable(getter):
+            return
+        try:
+            tasks = list(getter() or [])
+        except Exception:
+            logger.debug("get_active_tasks failed", exc_info=True)
+            return
+        for task in tasks:
+            task_id = getattr(task, "id", "")
+            if not task_id:
+                continue
+            try:
+                cancel(str(task_id))
+            except Exception:
+                logger.debug("cancel_task failed", exc_info=True)
+
+    def _tracker_phase_and_tokens(self) -> tuple[str, int]:
+        phase = ""
+        tokens = int(self._stream_tokens or 0)
+        try:
+            from apk_agent.ui import token_tracker
+        except Exception:
+            return phase, tokens
+        phase = str(getattr(token_tracker, "_agent_phase", "") or getattr(token_tracker, "agent_phase", "") or "")
+        stream_tokens = getattr(token_tracker, "_stream_tokens", None)
+        if stream_tokens is None:
+            stream_tokens = getattr(token_tracker, "stream_tokens", None)
+        if stream_tokens is None:
+            progress = getattr(token_tracker, "_stream_progress", None)
+            if progress is None:
+                progress = getattr(token_tracker, "stream_progress", None)
+            if isinstance(progress, dict):
+                stream_tokens = progress.get("tokens")
+            elif isinstance(progress, (tuple, list)) and progress:
+                stream_tokens = progress[0]
+        if stream_tokens is None:
+            stream_tokens = getattr(token_tracker, "turn_completion_tokens", 0)
+        try:
+            tokens = max(tokens, int(stream_tokens or 0))
+        except (TypeError, ValueError):
+            pass
+        return phase, tokens
+
+    def _progress_snapshot(self) -> tuple[str, int, list[str]]:
+        phase, tokens = self._tracker_phase_and_tokens()
+        orphans: list[str] = []
+        try:
+            from apk_agent.progress import list_orphans
+            listed = list_orphans()
+        except Exception:
+            listed = []
+            logger.debug("list_orphans failed", exc_info=True)
+        if isinstance(listed, list):
+            orphans = [str(name) for name in listed if name]
+        return phase, tokens, orphans
+
+    def _edit_heartbeat(self, chat_id: int) -> None:
+        phase, tokens, orphans = self._progress_snapshot()
+        state = self._live_states.get(chat_id)
+        if state is None or not state.busy:
+            return
+        generation = getattr(state, "_generation", None)
+        if generation is not None and generation != self._turn_generation:
+            return
+        if phase:
+            state.current_phase = phase
+        elapsed = time.time() - state.task_start_time if state.task_start_time > 0 else 0.0
+        lines = [
+            f"Elapsed: {_format_elapsed(elapsed)}",
+            f"Phase: {phase or state.current_phase or 'working'}",
+            f"Streamed tokens: {tokens}",
+        ]
+        if self._stream_preview:
+            lines.append(f"Preview: {_shorten(self._stream_preview, max_chars=60)}")
+        if orphans:
+            lines.append("Background: " + ", ".join(orphans))
+        self._set_status(chat_id, state, phase or "Working", "\n".join(lines))
+
+    def _heartbeat_loop(self, chat_id: int, stop: threading.Event) -> None:
+        last_edit = time.monotonic()
+        last_typing = time.monotonic()
+        while not stop.is_set():
+            now = time.monotonic()
+            if now - last_typing >= _TYPING_INTERVAL_SEC:
+                self._send_chat_action(chat_id, "typing")
+                last_typing = now
+            if now - last_edit >= _HEARTBEAT_EDIT_SEC:
+                try:
+                    self._edit_heartbeat(chat_id)
+                except Exception:
+                    logger.debug("Heartbeat edit failed", exc_info=True)
+                last_edit = now
+            stop.wait(0.25)
+
+    def _start_heartbeat(self, chat_id: int) -> None:
+        self._stop_heartbeat()
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(chat_id, stop),
+            daemon=True,
+            name=f"telegram-heartbeat-{chat_id}",
+        )
+        self._heartbeat_stop = stop
+        self._heartbeat_thread = thread
+        thread.start()
+
+    def _stop_heartbeat(self) -> None:
+        stop = self._heartbeat_stop
+        thread = self._heartbeat_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.0)
+        if self._heartbeat_thread is thread:
+            self._heartbeat_thread = None
+            self._heartbeat_stop = None
+
+    def _turn_still_current(self, generation: int) -> bool:
+        with self.worker_lock:
+            return self._turn_generation == generation
+
+    def _reserve_worker(self, chat_id: int, state: TelegramChatState) -> int | None:
+        if self._worker_running or state.busy:
+            return None
+        self._bind_turn_controls()
+        state.busy = True
+        self._worker_running = True
+        self.active_chat_id = chat_id
+        self._turn_generation += 1
+        generation = self._turn_generation
+        state._generation = generation
+        self._live_states[chat_id] = state
+        self.state_store.save_chat(chat_id, state)
+        return generation
+
+    def _launch_thread(self, chat_id: int, generation: int, target, args: tuple) -> None:
+        thread = threading.Thread(
+            target=self._worker_entry,
+            args=(chat_id, generation, target, args),
+            daemon=True,
+            name=f"telegram-worker-{chat_id}",
+        )
+        with self.worker_lock:
+            if self._turn_generation != generation or not self._worker_running:
+                return
+            self._worker_thread = thread
+        thread.start()
+
+    def _worker_entry(self, chat_id: int, generation: int, target, args: tuple) -> None:
+        try:
+            target(*args)
+        except Exception as exc:
+            if self._turn_still_current(generation):
+                logger.exception("Telegram worker failed")
+                state = self._live_states.get(chat_id) or self.state_store.get_chat(chat_id)
+                state._generation = generation
+                state.pending_interrupt = False
+                state.busy = False
+                state.current_phase = "error"
+                try:
+                    update_active_session(self.config.workspace_path, status="idle", phase="error")
+                except Exception:
+                    logger.debug("active session update failed", exc_info=True)
+                elapsed = time.time() - state.task_start_time if state.task_start_time > 0 else 0
+                self._set_status(
+                    chat_id,
+                    state,
+                    "Agent run failed",
+                    f"Error: {_shorten(str(exc), max_chars=200)}\nAfter {_format_elapsed(elapsed)}, {state.tools_run} tools run",
+                    record_event=f"❌ Failed: {_shorten(str(exc), max_chars=120)}",
+                )
+                try:
+                    self._send_message(
+                        chat_id,
+                        f"❌ Agent run failed after {_format_elapsed(elapsed)}:\n{_shorten(str(exc), max_chars=300)}",
+                    )
+                except Exception:
+                    logger.debug("failure notice send failed", exc_info=True)
+        finally:
+            self._finish_worker(chat_id, generation)
+
+    def _finish_worker(self, chat_id: int, generation: int) -> None:
+        with self.worker_lock:
+            current = self._turn_generation == generation
+        if current:
+            self._stop_heartbeat()
+        with self.worker_lock:
+            current = self._turn_generation == generation
+            if current and self._worker_thread is threading.current_thread():
+                self._worker_thread = None
+                self._worker_running = False
+                if self.active_chat_id == chat_id:
+                    self.active_chat_id = None
+            if current:
+                live = self._live_states.pop(chat_id, None)
+                if live is not None and live.busy and getattr(live, "_generation", None) == generation:
+                    live.busy = False
+                    self.state_store.save_chat(chat_id, live)
+
+    def _request_cancel(self) -> None:
+        event = self._cancel_event
+        if isinstance(event, threading.Event):
+            event.set()
+        self._abort_active_llm()
+        self._cancel_active_tools()
+
+    def _stop_active_turn(self, chat_id: int) -> None:
+        with self.worker_lock:
+            running = bool(self._worker_running and self.active_chat_id == chat_id)
+        if not running:
+            self._send_message(chat_id, "Nothing is running.")
+            return
+        self._request_cancel()
+        self._send_message(chat_id, "Stopping the current run.")
+
+    def _reset_chat(self, chat_id: int) -> None:
+        with self.worker_lock:
+            running_here = bool(self._worker_running and self.active_chat_id == chat_id)
+            other = bool(self._worker_running and self.active_chat_id not in (None, chat_id))
+            thread = self._worker_thread if running_here else None
+        if other:
+            self._send_message(chat_id, "Another task is running. Wait for it to finish, then send /new.")
+            return
+        if running_here:
+            self._request_cancel()
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=3.0)
+            with self.worker_lock:
+                still_alive = bool(thread is not None and thread.is_alive() and self._worker_thread is thread)
+            if still_alive:
+                self._send_message(chat_id, "Stopping the current run. Send /new again once it has stopped.")
+                return
+        with self.worker_lock:
+            self._turn_generation += 1
+            self._worker_running = False
+            if self.active_chat_id == chat_id:
+                self.active_chat_id = None
+            self._live_states.pop(chat_id, None)
+            state = self.state_store.get_chat(chat_id)
+            state.current_project_id = ""
+            state.pending_interrupt = False
+            state.awaiting_mode_choice = False
+            state.busy = False
+            state.block_autolink = True
+            state.last_artifact_path = ""
+            state.last_artifact_mtime = 0.0
+            state.status_recent_events = []
+            state.task_start_time = 0.0
+            state.current_phase = ""
+            state.last_tool_name = ""
+            self.state_store.save_chat(chat_id, state)
+        try:
+            clear_active_session(self.config.workspace_path)
+        except Exception:
+            logger.debug("clear_active_session failed", exc_info=True)
+        self._drop_graph_cache()
+        self._set_status(
+            chat_id,
+            state,
+            "Waiting for APK upload",
+            "Current project cleared. Send a new APK or XAPK file.",
+            record_event="Session reset",
+        )
+
+    def _autolink_locked(self, chat_id: int, state: TelegramChatState) -> str | None:
+        active = load_active_session(self.config.workspace_path)
+        if not active or not active.project_id:
+            return None
+        try:
+            project = self.pm.open_project(active.project_id)
+        except Exception:
+            return None
+        state.current_project_id = project.id
+        state.block_autolink = False
+        self.state_store.save_chat(chat_id, state)
+        src = "CLI" if active.started_by == "cli" else "Telegram"
+        return (
+            f"🔗 Auto-linked to active project from {src}:\n"
+            f"📦 {project.apk_name}\n"
+            f"🆔 {project.id[:12]}"
+        )
+
+    def _apply_mode_choice(self, state: TelegramChatState, mode: str) -> str:
+        if mode == "auto":
+            state.auto_mode = True
+            state.human_mode = False
+            state.awaiting_mode_choice = False
+            return (
+                "🤖 Auto mode ON\n\n"
+                "Send the task to run. The agent will keep going until the task is finished."
+            )
+        state.human_mode = True
+        state.auto_mode = False
+        state.awaiting_mode_choice = False
+        return (
+            "🧠 Human mode ON\n\n"
+            "Send the task to run. The agent will pause when a subtask finishes or needs a decision."
+        )
+
+    def _iter_graph_events(
+        self,
+        graph,
+        stream_input: Any,
+        graph_config: dict[str, Any],
+        *,
+        is_resume: bool,
+        cancel_event: threading.Event,
+        generation: int,
+    ):
+        try:
+            from apk_agent.llm import provider as provider_mod
+        except Exception:
+            provider_mod = None
+        cancelled_types: list[type] = []
+        deadline_types: list[type] = []
+        is_retryable = None
+        if provider_mod is not None:
+            cancelled = getattr(provider_mod, "LLMCancelled", None)
+            deadline = getattr(provider_mod, "LLMDeadlineExceeded", None)
+            if isinstance(cancelled, type):
+                cancelled_types.append(cancelled)
+            if isinstance(deadline, type):
+                deadline_types.append(deadline)
+            is_retryable = getattr(provider_mod, "is_retryable_api_error", None)
+        cancelled_tuple = tuple(cancelled_types)
+        deadline_tuple = tuple(deadline_types)
+
+        winerror_attempts = 0
+        winerror_started: float | None = None
+        transient_attempts = 0
+        while True:
+            if cancel_event.is_set() or not self._turn_still_current(generation):
+                return
+            saw_stream_event = False
+            try:
+                if is_resume:
+                    events = graph.stream(Command(resume=stream_input), config=graph_config, stream_mode="updates")
+                else:
+                    events = graph.stream(stream_input, config=graph_config, stream_mode="updates")
+                for event in events:
+                    if cancel_event.is_set() or not self._turn_still_current(generation):
+                        return
+                    saw_stream_event = True
+                    yield event
+                return
+            except OSError as exc:
+                if _is_winerror_32(exc) and not saw_stream_event:
+                    now = time.monotonic()
+                    if winerror_started is None:
+                        winerror_started = now
+                    winerror_attempts += 1
+                    if (
+                        winerror_attempts >= _STREAM_WINERROR_ATTEMPTS
+                        or (now - winerror_started) >= _STREAM_WINERROR_BUDGET_SEC
+                    ):
+                        raise
+                    logger.warning(
+                        "File lock during checkpoint — retrying (%d/%d): %s",
+                        winerror_attempts,
+                        _STREAM_WINERROR_ATTEMPTS,
+                        exc,
+                    )
+                    if cancel_event.wait(0.5):
+                        return
+                    continue
+                raise
+            except Exception as exc:
+                if cancelled_tuple and isinstance(exc, cancelled_tuple):
+                    cancel_event.set()
+                    return
+                if deadline_tuple and isinstance(exc, deadline_tuple):
+                    raise
+                if cancel_event.is_set() or not self._turn_still_current(generation):
+                    return
+                retryable = bool(is_retryable(exc)) if callable(is_retryable) else False
+                if retryable and transient_attempts < _STREAM_TRANSIENT_ATTEMPTS and not saw_stream_event:
+                    transient_attempts += 1
+                    wait = transient_attempts * 5
+                    logger.warning(
+                        "Transient stream error (%d/%d): %s — retrying in %ss",
+                        transient_attempts,
+                        _STREAM_TRANSIENT_ATTEMPTS,
+                        str(exc)[:160],
+                        wait,
+                    )
+                    if cancel_event.wait(wait):
+                        return
+                    continue
+                raise
+
+    def _finish_cancelled(self, chat_id: int, state: TelegramChatState, generation: int) -> None:
+        if not self._turn_still_current(generation):
+            return
+        state.pending_interrupt = False
+        state.busy = False
+        state.last_tool_name = ""
+        state.current_phase = "stopped"
+        try:
+            update_active_session(self.config.workspace_path, status="idle", phase="stopped")
+        except Exception:
+            logger.debug("active session update failed", exc_info=True)
+        self._set_status(
+            chat_id,
+            state,
+            "Run stopped",
+            "The current run was cancelled.",
+            record_event="Stopped",
+        )
+
     def _handle_command(self, chat_id: int, text: str) -> None:
-        cmd, _, arg = text.partition(" ")
-        arg = arg.strip().lower()
+        cmd, arg = _normalize_command(text)
+        arg = arg.lower()
         state = self._load_chat_state(chat_id)
+
+        if cmd == "/stop":
+            self._stop_active_turn(chat_id)
+            return
 
         if cmd == "/start":
             self._send_message(
@@ -979,6 +1699,7 @@ class TelegramBotService:
                 "📖 APK Agent Command Deck\n\n"
                 "Core controls:\n"
                 "• /status — live progress, metrics, and recent activity\n"
+                "• /stop — cancel the running task\n"
                 "• /auto on|off — one-shot execution mode\n"
                 "• /human on|off — subtask-by-subtask mode with clarification pauses\n"
                 "• /context [N] — view or change context window\n"
@@ -996,20 +1717,7 @@ class TelegramBotService:
             return
 
         if cmd == "/new":
-            state.current_project_id = ""
-            state.pending_interrupt = False
-            state.awaiting_mode_choice = False
-            state.busy = False
-            state.last_artifact_path = ""
-            state.last_artifact_mtime = 0.0
-            state.status_recent_events = []
-            self._set_status(
-                chat_id,
-                state,
-                "Waiting for APK upload",
-                "Current project cleared. Send a new APK or XAPK file.",
-                record_event="Session reset",
-            )
+            self._reset_chat(chat_id)
             return
 
         if cmd == "/status":
@@ -1034,6 +1742,7 @@ class TelegramBotService:
         if cmd == "/auto":
             if arg in {"on", "off"}:
                 state.auto_mode = arg == "on"
+                state.awaiting_mode_choice = False
                 self._set_status(
                     chat_id,
                     state,
@@ -1048,6 +1757,7 @@ class TelegramBotService:
         if cmd == "/human":
             if arg in {"on", "off"}:
                 state.human_mode = arg == "on"
+                state.awaiting_mode_choice = False
                 if state.human_mode:
                     msg = (
                         "🧠 Human Thinking mode ON\n\n"
@@ -1110,12 +1820,7 @@ class TelegramBotService:
         self._send_message(chat_id, "Unknown command. Use /help.")
 
     def _handle_document(self, chat_id: int, message: dict[str, Any]) -> None:
-        state = self._load_chat_state(chat_id)
-        if state.busy:
-            self._send_message(chat_id, "A task is already running. Wait for it to finish before uploading another APK.")
-            return
-
-        doc = message["document"]
+        doc = message.get("document") or {}
         file_name = doc.get("file_name") or f"upload-{doc.get('file_unique_id', 'apk')}.apk"
         suffix = Path(file_name).suffix.lower()
         if suffix not in {".apk", ".xapk"}:
@@ -1132,13 +1837,32 @@ class TelegramBotService:
             )
             return
 
-        # -----------------------------------------------------------
-        # Check if there's already an active project (from CLI or earlier)
-        # If so, import the APK into that project instead of creating new
-        # -----------------------------------------------------------
+        with self.worker_lock:
+            state = self._load_chat_state(chat_id)
+            generation = self._reserve_worker(chat_id, state)
+        if generation is None:
+            self._send_message(chat_id, "A task is already running. Wait for it to finish before uploading another APK.")
+            return
+        self._launch_thread(
+            chat_id,
+            generation,
+            self._import_document,
+            (chat_id, doc, file_name, upload_size, generation),
+        )
+
+    def _import_document(
+        self,
+        chat_id: int,
+        doc: dict[str, Any],
+        file_name: str,
+        upload_size: int,
+        generation: int,
+    ) -> None:
+        state = self._live_states.get(chat_id) or self.state_store.get_chat(chat_id)
+        state._generation = generation
         active = load_active_session(self.config.workspace_path)
         existing_project: Project | None = None
-        if active and active.project_id:
+        if active and active.project_id and not state.block_autolink:
             try:
                 existing_project = self.pm.open_project(active.project_id)
             except Exception:
@@ -1146,7 +1870,6 @@ class TelegramBotService:
 
         chat_upload_dir = self.config.workspace_path / "telegram_uploads" / str(chat_id)
         download_path = chat_upload_dir / file_name
-
         state.status_recent_events = []
         self._set_status(
             chat_id,
@@ -1155,21 +1878,55 @@ class TelegramBotService:
             f"File: {file_name}\nSize: {upload_size / (1024 * 1024):.1f} MB",
             record_event=f"Upload received: {file_name}",
         )
+        project: Project | None = None
         try:
-            self._set_status(chat_id, state, "Preparing Telegram download", f"Resolving remote file path for {file_name}.", record_event="Resolved Telegram file metadata")
+            if self._cancel_event.is_set() or not self._turn_still_current(generation):
+                return
+            self._set_status(
+                chat_id,
+                state,
+                "Preparing Telegram download",
+                f"Resolving remote file path for {file_name}.",
+                record_event="Resolved Telegram file metadata",
+            )
             telegram_file = self.api.get_file(doc["file_id"])
+            if self._cancel_event.is_set() or not self._turn_still_current(generation):
+                return
             self._send_chat_action(chat_id, "upload_document")
-            self._set_status(chat_id, state, "Downloading APK from Telegram", f"Downloading {file_name} from Telegram cloud.", record_event=f"Downloading {file_name}")
+            self._set_status(
+                chat_id,
+                state,
+                "Downloading APK from Telegram",
+                f"Downloading {file_name} from Telegram cloud.",
+                record_event=f"Downloading {file_name}",
+            )
             self.api.download_file(telegram_file["file_path"], download_path)
+            if self._cancel_event.is_set() or not self._turn_still_current(generation):
+                return
 
             if existing_project:
                 project = self.pm.import_package(existing_project, download_path, self.config.max_apk_size_mb)
-                self._set_status(chat_id, state, "Package added to existing project", f"Linked to active project {project.id[:12]}.", record_event=f"Package added to project {project.id[:12]}")
+                self._set_status(
+                    chat_id,
+                    state,
+                    "Package added to existing project",
+                    f"Linked to active project {project.id[:12]}.",
+                    record_event=f"Package added to project {project.id[:12]}",
+                )
             else:
-                self._set_status(chat_id, state, "Importing APK into workspace", f"Creating project from {file_name}.", record_event="Importing APK into workspace")
+                self._set_status(
+                    chat_id,
+                    state,
+                    "Importing APK into workspace",
+                    f"Creating project from {file_name}.",
+                    record_event="Importing APK into workspace",
+                )
                 project = self.pm.create_project(download_path, self.config.max_apk_size_mb)
         except Exception as exc:
+            if not self._turn_still_current(generation):
+                return
             logger.exception("Failed to import Telegram APK")
+            state.busy = False
             self._set_status(
                 chat_id,
                 state,
@@ -1186,14 +1943,17 @@ class TelegramBotService:
             except OSError:
                 pass
 
+        if project is None or not self._turn_still_current(generation):
+            return
+
         state.current_project_id = project.id
         state.pending_interrupt = False
         state.awaiting_mode_choice = True
+        state.block_autolink = False
         state.busy = False
         state.last_artifact_path = ""
         state.last_artifact_mtime = 0.0
 
-        # Announce project to shared state so CLI can see it
         from apk_agent.session import ActiveSession
         save_active_session(
             self.config.workspace_path,
@@ -1207,64 +1967,82 @@ class TelegramBotService:
             ),
         )
 
+        with self.worker_lock:
+            if self._turn_generation != generation:
+                return
+            self._worker_running = False
+            if self.active_chat_id == chat_id:
+                self.active_chat_id = None
+            self.state_store.save_chat(chat_id, state)
+
         linked_label = "linked to active project" if existing_project else "new project created"
         self._set_status(
             chat_id,
             state,
             "APK imported successfully",
-            f"Project: {project.id}\nFile: {project.apk_name}\n({linked_label})\nSend your task.",
+            f"Project: {project.id}\nFile: {project.apk_name}\n({linked_label})\nChoose auto or human, then send your task.",
             record_event=f"Project ready: {project.id} ({linked_label})",
         )
-
         self._send_message(
             chat_id,
             f"✅ APK imported and ready\n\n"
             f"📦 {project.apk_name}\n"
             f"🆔 {project.id[:12]}\n"
             f"{'🔗 Linked to active project' if existing_project else '🆕 New project created'}\n\n"
-            "Next step: send a concrete task.\n\n"
-            "High-value examples:\n"
-            "• \"full security audit\"\n"
-            "• \"bypass premium and validate every patch\"\n"
-            "• \"remove ads, rebuild, and sign\"",
+            "Choose a mode before the first task:\n"
+            "• auto — one-shot execution\n"
+            "• human — pause between subtasks\n\n"
+            "Reply `auto` or `human`, or use /auto on or /human on.\n"
+            "Then send a concrete task.",
             reply_markup=_reply_keyboard(),
             dedupe_key=f"apk-ready:{project.id}",
         )
 
     def _handle_text(self, chat_id: int, text: str) -> None:
-        state = self._load_chat_state(chat_id)
-        lowered = text.strip().lower()
-
-        if not state.current_project_id:
-            # Auto-link to an active project started from CLI (or another Telegram session)
-            active = load_active_session(self.config.workspace_path)
-            if active and active.project_id:
-                try:
-                    project = self.pm.open_project(active.project_id)
-                    state.current_project_id = project.id
-                    self.state_store.save_chat(chat_id, state)
-                    src = "CLI" if active.started_by == "cli" else "Telegram"
-                    self._send_message(
-                        chat_id,
-                        f"🔗 Auto-linked to active project from {src}:\n"
-                        f"📦 {project.apk_name}\n"
-                        f"🆔 {project.id[:12]}",
-                    )
-                except Exception:
-                    self._send_message(chat_id, "No active project yet. Send an APK or XAPK file first.")
-                    return
+        reply: str | None = None
+        link_notice: str | None = None
+        start_turn = False
+        generation = 0
+        resume = False
+        state: TelegramChatState | None = None
+        with self.worker_lock:
+            state = self._load_chat_state(chat_id)
+            if self._worker_running or state.busy:
+                reply = "A task is already running. Wait for the current run to finish."
             else:
-                self._send_message(chat_id, "No active project yet. Send an APK or XAPK file first.")
-                return
-
-        if state.busy:
-            self._send_message(chat_id, "A task is already running. Wait for the current run to finish.")
+                if not state.current_project_id:
+                    if state.block_autolink:
+                        reply = "No active project yet. Send an APK or XAPK file first."
+                    else:
+                        link_notice = self._autolink_locked(chat_id, state)
+                        if not state.current_project_id:
+                            reply = "No active project yet. Send an APK or XAPK file first."
+                if reply is None and state.awaiting_mode_choice:
+                    mode = _interpret_mode_choice(text)
+                    if mode is None:
+                        reply = (
+                            "Choose a mode before the first task.\n"
+                            "Reply `auto` or `human`, or use /auto on or /human on."
+                        )
+                    else:
+                        reply = self._apply_mode_choice(state, mode)
+                        self.state_store.save_chat(chat_id, state)
+                if reply is None and state.current_project_id:
+                    resume = state.pending_interrupt
+                    state.awaiting_mode_choice = False
+                    reserved = self._reserve_worker(chat_id, state)
+                    if reserved is None:
+                        reply = "A task is already running. Wait for the current run to finish."
+                    else:
+                        generation = reserved
+                        start_turn = True
+        if link_notice:
+            self._send_message(chat_id, link_notice)
+        if reply and not start_turn:
+            self._send_message(chat_id, reply)
             return
-
-        resume = state.pending_interrupt
-        state.awaiting_mode_choice = False
-        state.busy = True
-        self.state_store.save_chat(chat_id, state)
+        if not start_turn or state is None:
+            return
         self._set_status(
             chat_id,
             state,
@@ -1272,55 +2050,15 @@ class TelegramBotService:
             f"Request: {_shorten(text, max_chars=220)}",
             record_event=f"User request: {_shorten(text, max_chars=120)}",
         )
+        self._launch_thread(chat_id, generation, self._run_turn, (chat_id, text, resume, generation))
 
-        thread = threading.Thread(
-            target=self._run_turn_worker,
-            args=(chat_id, text, resume),
-            daemon=True,
-        )
-        thread.start()
-
-    def _run_turn_worker(self, chat_id: int, text: str, resume: bool) -> None:
-        if not self.worker_lock.acquire(blocking=False):
-            state = self.state_store.get_chat(chat_id, True)
-            state.busy = False
-            self._set_status(
-                chat_id,
-                state,
-                "Bridge busy",
-                "Another Telegram task is already running globally. Try again in a moment.",
-                record_event="Global worker busy",
-            )
+    def _run_turn(self, chat_id: int, text: str, resume: bool, generation: int) -> None:
+        if not self._turn_still_current(generation):
             return
-
-        self.active_chat_id = chat_id
-        try:
-            self._run_turn(chat_id, text, resume=resume)
-        except Exception as exc:
-            logger.exception("Telegram turn failed")
-            state = self.state_store.get_chat(chat_id, True)
-            state.pending_interrupt = False
-            state.busy = False
-            state.current_phase = "error"
-            update_active_session(self.config.workspace_path, status="idle", phase="error")
-            elapsed = time.time() - state.task_start_time if state.task_start_time > 0 else 0
-            self._set_status(
-                chat_id,
-                state,
-                "Agent run failed",
-                f"Error: {_shorten(str(exc), max_chars=200)}\n"
-                f"After {_format_elapsed(elapsed)}, {state.tools_run} tools run",
-                record_event=f"❌ Failed: {_shorten(str(exc), max_chars=120)}",
-            )
-            self._send_message(chat_id, f"❌ Agent run failed after {_format_elapsed(elapsed)}:\n{_shorten(str(exc), max_chars=300)}")
-        finally:
-            self.active_chat_id = None
-            self.worker_lock.release()
-
-    def _run_turn(self, chat_id: int, text: str, *, resume: bool) -> None:
-        state = self.state_store.get_chat(chat_id, True)
+        state = self._live_states.get(chat_id) or self.state_store.get_chat(chat_id, True)
+        state._generation = generation
         project = self.pm.open_project(state.current_project_id)
-        config = AppConfig.load()
+        config = self.config
         config.validate()
 
         # Announce active session so CLI can see it
@@ -1344,10 +2082,9 @@ class TelegramBotService:
         _td._auto_mode = state.auto_mode
         _td._human_mode = state.human_mode
 
-        from apk_agent.agent.graph import build_graph, set_active_thread
+        from apk_agent.agent.graph import set_active_thread
 
-        checkpointer = get_sqlite_checkpointer(project.workspace_path)
-        graph, _ = build_graph(config, project, checkpointer=checkpointer)
+        graph, _checkpointer = self._get_cached_graph(project)
         graph_config = build_langgraph_run_config(session_meta.thread_id)
         set_active_thread(session_meta.thread_id)
 
@@ -1374,6 +2111,8 @@ class TelegramBotService:
         state.last_tool_name = ""
         state.current_phase = "starting"
         self._send_chat_action(chat_id, "typing")
+        self._start_heartbeat(chat_id)
+        cancel_event = self._cancel_event
         self._set_status(
             chat_id,
             state,
@@ -1383,17 +2122,38 @@ class TelegramBotService:
         )
 
         while True:
+            if cancel_event.is_set() or not self._turn_still_current(generation):
+                self._finish_cancelled(chat_id, state, generation)
+                return
             interrupt_info: dict[str, Any] | None = None
+            try:
+                for event in self._iter_graph_events(
+                    graph,
+                    stream_input,
+                    graph_config,
+                    is_resume=is_resume,
+                    cancel_event=cancel_event,
+                    generation=generation,
+                ):
+                    try:
+                        interrupt_info = self._process_stream_event(chat_id, state, event)
+                    except Exception:
+                        logger.exception("Telegram stream send failed; continuing the run")
+                        interrupt_info = None
+                        continue
+                    if interrupt_info:
+                        break
+                    if cancel_event.is_set() or not self._turn_still_current(generation):
+                        break
+            except Exception:
+                if cancel_event.is_set() or not self._turn_still_current(generation):
+                    self._finish_cancelled(chat_id, state, generation)
+                    return
+                raise
 
-            if is_resume:
-                events = graph.stream(Command(resume=stream_input), config=graph_config, stream_mode="updates")
-            else:
-                events = graph.stream(stream_input, config=graph_config, stream_mode="updates")
-
-            for event in events:
-                interrupt_info = self._process_stream_event(chat_id, state, event)
-                if interrupt_info:
-                    break
+            if cancel_event.is_set() or not self._turn_still_current(generation):
+                self._finish_cancelled(chat_id, state, generation)
+                return
 
             if not interrupt_info:
                 break
@@ -1418,7 +2178,13 @@ class TelegramBotService:
             state.busy = False
             headline = "🧠 What's next?" if is_human_step else "Waiting for your reply"
             event_tag = "🧠 Awaiting next step" if is_human_step else "❓ Awaiting user input"
-            self.state_store.save_chat(chat_id, state)
+            with self.worker_lock:
+                if self._turn_generation != generation:
+                    return
+                self._worker_running = False
+                if self.active_chat_id == chat_id:
+                    self.active_chat_id = None
+                self.state_store.save_chat(chat_id, state)
             self._set_status(
                 chat_id,
                 state,
@@ -1435,6 +2201,8 @@ class TelegramBotService:
             save_session_meta(session_meta, project.workspace_path)
             return
 
+        if not self._turn_still_current(generation):
+            return
         state.pending_interrupt = False
         state.busy = False
         state.last_tool_name = ""
@@ -1537,6 +2305,13 @@ class TelegramBotService:
         return meta
 
     def _process_stream_event(self, chat_id: int, state: TelegramChatState, event: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            return self._process_stream_event_impl(chat_id, state, event)
+        except Exception:
+            logger.exception("Telegram stream send failed; continuing the run")
+            return None
+
+    def _process_stream_event_impl(self, chat_id: int, state: TelegramChatState, event: dict[str, Any]) -> dict[str, Any] | None:
         for node_name, node_output in event.items():
             if node_name == "agent":
                 messages = node_output.get("messages", [])
