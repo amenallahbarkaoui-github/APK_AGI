@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -24,9 +25,22 @@ from apk_agent.progress import report_progress
 # Shared thread pool for parallel search I/O
 _ADV_SEARCH_POOL = ThreadPoolExecutor(max_workers=recommended_file_scan_workers())
 
-# Smart search result cache: (query, search_type, frozenset(base_dirs)) → (timestamp, result)
+# Smart search result cache: (query, search_type, dirs, max_results, exclude, fingerprint) → (timestamp, result)
 _smart_search_cache: dict[tuple, tuple[float, dict]] = {}
+_SMART_SEARCH_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 60.0
+
+
+def clear_smart_search_cache() -> None:
+    """Drop cached smart_search results."""
+    with _SMART_SEARCH_LOCK:
+        _smart_search_cache.clear()
+
+
+def _sweep_smart_search_cache(now: float) -> None:
+    expired = [key for key, (ts, _result) in _smart_search_cache.items() if now - ts >= _CACHE_TTL_SECONDS]
+    for key in expired:
+        _smart_search_cache.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -672,15 +686,28 @@ def smart_search(
         Dict with matches grouped by file.
     """
     # --- Cache check ---
-    cache_key = (query, search_type, frozenset(str(d) for d in (base_dirs or [])))
+    from apk_agent.tools.index_cache import search_roots_fingerprint
+
+    fingerprint = search_roots_fingerprint(base_dirs or [])
+    cache_key = (
+        query,
+        search_type,
+        frozenset(str(d) for d in (base_dirs or [])),
+        int(max_results),
+        bool(exclude_packages),
+        fingerprint,
+    )
     now = time.monotonic()
-    cached = _smart_search_cache.get(cache_key)
-    if cached:
-        ts, cached_result = cached
-        if now - ts < _CACHE_TTL_SECONDS:
-            cached_result = dict(cached_result)
-            cached_result["cached"] = True
-            return cached_result
+    with _SMART_SEARCH_LOCK:
+        _sweep_smart_search_cache(now)
+        cached = _smart_search_cache.get(cache_key)
+        if cached:
+            ts, cached_result = cached
+            if now - ts < _CACHE_TTL_SECONDS:
+                cached_result = dict(cached_result)
+                cached_result["cached"] = True
+                return cached_result
+            _smart_search_cache.pop(cache_key, None)
 
     _type_extensions = {
         "code": [".java", ".kt", ".smali"],
@@ -795,6 +822,9 @@ def smart_search(
         result["hint_refine"] = f"Results capped at {max_results}. Refine your query for more precise results."
 
     # --- Cache result ---
-    _smart_search_cache[cache_key] = (now, result)
+    if result.get("success") is not False:
+        with _SMART_SEARCH_LOCK:
+            _sweep_smart_search_cache(now)
+            _smart_search_cache[cache_key] = (now, result)
 
     return result

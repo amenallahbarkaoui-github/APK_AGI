@@ -33,6 +33,7 @@ from pathlib import Path
 
 from apk_agent.parallelism import recommended_file_scan_workers
 from apk_agent.progress import ToolCancelled, check_cancelled
+from apk_agent.tools.index_cache import atomic_replace
 
 _log = logging.getLogger(__name__)
 _POOL_CHUNK = 200
@@ -337,12 +338,45 @@ def _parse_smali_to_data(
 # Persistence — save / load graph
 # ---------------------------------------------------------------------------
 
+def _graph_problem_count(G: "nx.DiGraph", key: str) -> int:
+    meta = getattr(G, "graph", None) or {}
+    try:
+        return int(meta.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def save_graph(G: "nx.DiGraph", output_path: Path) -> dict:
     """Save graph to pickle file. Returns stats."""
     _ensure_networkx()
+    output_path = Path(output_path)
+    failed = _graph_problem_count(G, "failed_files")
+    skipped = _graph_problem_count(G, "skipped_files")
+    if failed > 0 or skipped > 0:
+        return {
+            "success": False,
+            "kept_previous": output_path.is_file(),
+            "path": str(output_path),
+            "error": "Refusing to persist a code graph built with failed files.",
+            "failed_files": failed,
+            "skipped_files": skipped,
+            "nodes": G.number_of_nodes(),
+            "edges": G.number_of_edges(),
+            "classes": G.graph.get("total_classes", 0),
+            "methods": G.graph.get("total_methods", 0),
+        }
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "wb") as f:
-        pickle.dump(G, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump(G, f, protocol=pickle.HIGHEST_PROTOCOL)
+        atomic_replace(tmp, output_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     size_kb = output_path.stat().st_size / 1024
     return {
         "success": True,
@@ -356,12 +390,18 @@ def save_graph(G: "nx.DiGraph", output_path: Path) -> dict:
 
 
 def load_graph(graph_path: Path) -> "nx.DiGraph | None":
-    """Load graph from pickle. Returns None if not found."""
+    """Load graph from pickle. Returns None if missing or unreadable."""
     _ensure_networkx()
     if not graph_path.is_file():
         return None
-    with open(graph_path, "rb") as f:
-        return pickle.load(f)
+    try:
+        with open(graph_path, "rb") as f:
+            loaded = pickle.load(f)
+        if loaded is None or not hasattr(loaded, "number_of_nodes"):
+            return None
+        return loaded
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------

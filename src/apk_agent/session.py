@@ -22,6 +22,8 @@ from typing import Any, Optional
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from apk_agent.tools.index_cache import atomic_write_text
+
 logger = logging.getLogger("apk_agent.session")
 
 _CORRUPT_CHECKPOINT_DIR = "corrupt_checkpoints"
@@ -70,9 +72,9 @@ def save_session_meta(meta: SessionMeta, project_path: str | Path) -> None:
     """Persist session metadata to disk."""
     sdir = _session_dir(project_path)
     sdir.mkdir(parents=True, exist_ok=True)
-    _meta_path(project_path).write_text(
+    atomic_write_text(
+        _meta_path(project_path),
         json.dumps(asdict(meta), indent=2, ensure_ascii=False),
-        encoding="utf-8",
     )
 
 
@@ -144,13 +146,10 @@ def _active_session_path(workspace_root: str | Path) -> Path:
 
 def save_active_session(workspace_root: str | Path, active: ActiveSession) -> None:
     """Atomically write the active session file."""
-    target = _active_session_path(workspace_root)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(
+    atomic_write_text(
+        _active_session_path(workspace_root),
         json.dumps(asdict(active), indent=2, ensure_ascii=False),
-        encoding="utf-8",
     )
-    tmp.replace(target)  # atomic on same filesystem
 
 
 def load_active_session(workspace_root: str | Path) -> ActiveSession | None:

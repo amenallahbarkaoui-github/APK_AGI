@@ -13,6 +13,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from apk_agent.tools.index_cache import atomic_write_text
+
 
 PACK_VERSION = 1
 
@@ -123,11 +125,7 @@ def build_app_knowledge_pack(
 def save_app_knowledge_pack(pack: dict[str, Any], output_path: str | Path) -> dict[str, Any]:
     """Persist a knowledge pack as JSON using an atomic replace."""
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_suffix(output.suffix + ".tmp")
-    payload = json.dumps(pack, ensure_ascii=False, indent=2)
-    temp.write_text(payload, encoding="utf-8")
-    temp.replace(output)
+    atomic_write_text(output, json.dumps(pack, ensure_ascii=False, indent=2))
     return {
         "success": True,
         "path": str(output),

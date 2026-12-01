@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from apk_agent.tools.index_cache import atomic_write_text
+
 
 @dataclass
 class Project:
@@ -516,7 +518,7 @@ class ProjectManager:
 
     def _save_meta(self, project: Project) -> None:
         meta_path = Path(project.workspace_path) / "project.json"
-        meta_path.write_text(
+        atomic_write_text(
+            meta_path,
             json.dumps(asdict(project), indent=2, ensure_ascii=False),
-            encoding="utf-8",
         )
