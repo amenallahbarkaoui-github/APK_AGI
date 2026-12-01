@@ -14,6 +14,7 @@ def decompile(
     output_dir: str | Path,
     log_file: Optional[Path] = None,
     force: bool = True,
+    timeout: int = 3600,
 ) -> ToolResult:
     """Decompile an APK using apktool d.
 
@@ -26,7 +27,7 @@ def decompile(
     if force:
         cmd.append("-f")
 
-    result = run_tool_command(cmd, log_file=log_file, timeout=300)
+    result = run_tool_command(cmd, log_file=log_file, timeout=timeout)
     if result.success:
         result.artifacts["output_dir"] = str(output_dir)
         # list some key dirs found
@@ -44,6 +45,7 @@ def build(
     log_file: Optional[Path] = None,
     use_aapt2: bool = True,
     force_all: bool = False,
+    timeout: int = 3600,
 ) -> ToolResult:
     """Rebuild an APK from decompiled apktool project using apktool b.
 
@@ -62,7 +64,7 @@ def build(
     else:
         output_apk = project_dir / "dist" / (project_dir.name + ".apk")
 
-    result = run_tool_command(cmd, log_file=log_file, timeout=300)
+    result = run_tool_command(cmd, log_file=log_file, timeout=timeout)
 
     # If build failed due to private resource errors, retry with --force-all
     if not result.success and not force_all:
@@ -71,7 +73,7 @@ def build(
             result = run_tool_command(
                 cmd + (["--force-all"] if "--force-all" not in cmd else []),
                 log_file=log_file,
-                timeout=300,
+                timeout=timeout,
             )
 
     if result.success:

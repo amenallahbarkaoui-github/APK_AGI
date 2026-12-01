@@ -60,11 +60,12 @@ def dump_resources(
     result = run_tool_command(cmd, log_file=log_file, timeout=120)
 
     if resource_type and result.success:
-        # Filter output lines to show only matching resource type
-        filtered = []
-        for line in result.stdout.splitlines():
-            if resource_type.lower() in line.lower():
-                filtered.append(line)
+        full_stdout = result.stdout or ""
+        filtered = [
+            line
+            for line in full_stdout.splitlines()
+            if resource_type.lower() in line.lower()
+        ]
         if filtered:
             result.artifacts["filtered_resources"] = list(filtered[:100])
             result.artifacts["filter"] = resource_type
@@ -73,7 +74,7 @@ def dump_resources(
 
 def _parse_badging_output(result: ToolResult) -> None:
     """Parse aapt2 dump badging output into structured artifacts."""
-    text = result.stdout
+    text = result.stdout or ""
 
     # Package info
     pkg_match = re.search(

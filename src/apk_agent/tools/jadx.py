@@ -15,6 +15,7 @@ def decompile(
     log_file: Optional[Path] = None,
     threads: int = 4,
     show_bad_code: bool = True,
+    timeout: int = 3000,
 ) -> ToolResult:
     """Decompile APK to Java source using JADX.
 
@@ -33,7 +34,7 @@ def decompile(
     if show_bad_code:
         cmd.append("--show-bad-code")
 
-    result = run_tool_command(cmd, log_file=log_file, timeout=600)
+    result = run_tool_command(cmd, log_file=log_file, timeout=timeout)
     if result.success or output_dir.exists():
         result.artifacts["output_dir"] = str(output_dir)
         # discover top-level packages

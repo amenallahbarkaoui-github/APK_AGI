@@ -14,6 +14,7 @@ def convert(
     output_jar: str | Path,
     force: bool = True,
     log_file: Optional[Path] = None,
+    timeout: int = 3000,
 ) -> ToolResult:
     """Convert a .dex or .apk file to a .jar using dex2jar.
 
@@ -35,7 +36,7 @@ def convert(
     if force:
         cmd.append("--force")
 
-    result = run_tool_command(cmd, log_file=log_file, timeout=300)
+    result = run_tool_command(cmd, log_file=log_file, timeout=timeout)
 
     if result.success or output_jar.is_file():
         result.artifacts["jar_path"] = str(output_jar)
