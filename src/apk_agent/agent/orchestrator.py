@@ -27,7 +27,12 @@ from apk_agent.agent.state import AgentState
 from apk_agent.agent.sub_agents import SUB_AGENT_CATALOG, SubAgentDef
 from apk_agent.agent.tools_def import ALL_TOOLS, set_tool_context
 from apk_agent.config import AppConfig
-from apk_agent.llm.provider import get_llm, is_quota_exhausted_error, is_retryable_api_error
+from apk_agent.llm.provider import (
+    get_llm,
+    invoke_with_deadline,
+    is_quota_exhausted_error,
+    is_retryable_api_error,
+)
 from apk_agent.parallelism import build_langgraph_run_config
 from apk_agent.progress import ProgressManager, TaskStatus, progress_manager
 from apk_agent.workspace import Project
@@ -36,6 +41,65 @@ logger = logging.getLogger("apk_agent.orchestrator")
 
 # Max content array elements allowed by the API (aimlapi.com proxy limit)
 _MAX_CONTENT_BLOCKS = 5
+_HISTORY_LIMIT = 20
+_PARALLEL_WAVE_TIMEOUT_SEC = 600
+
+
+def _trim_recent(items: list, limit: int = _HISTORY_LIMIT) -> None:
+    extra = len(items) - limit
+    if extra > 0:
+        del items[:extra]
+
+
+def _invoke_llm(llm, messages, config: AppConfig, *, raw_llm=None):
+    from apk_agent.agent.graph import get_session_cancel_event
+
+    return invoke_with_deadline(
+        llm,
+        messages,
+        llm=raw_llm if raw_llm is not None else llm,
+        deadline_sec=float(getattr(config, "llm_call_deadline_sec", 600) or 600),
+        cancel_event=get_session_cancel_event(),
+    )
+
+
+def _parallel_task_failure(task_info: dict, message: str) -> dict:
+    return {
+        "agent": task_info.get("agent"),
+        "task": task_info.get("task"),
+        "result": message,
+        "success": False,
+    }
+
+
+def _collect_parallel_futures(futures: dict, timeout_sec: float) -> tuple[list[dict], bool]:
+    """Gather parallel sub-agent futures, marking whatever is still running after timeout."""
+    results: list[dict] = []
+    seen: set = set()
+    timed_out = False
+
+    def _record(future, task_info: dict) -> None:
+        try:
+            results.append(future.result())
+        except Exception as exc:
+            logger.error("Parallel task failed: %s", exc)
+            results.append(_parallel_task_failure(task_info, f"Error: {exc}"))
+
+    try:
+        for future in as_completed(futures, timeout=timeout_sec):
+            seen.add(future)
+            _record(future, futures[future])
+    except TimeoutError:
+        timed_out = True
+        for future, task_info in futures.items():
+            if future in seen:
+                continue
+            if future.done() and not future.cancelled():
+                _record(future, task_info)
+            else:
+                logger.error("Parallel task timed out: %s", task_info.get("agent"))
+                results.append(_parallel_task_failure(task_info, "Error: parallel wave timed out"))
+    return results, timed_out
 
 
 def _message_content_to_text(content: Any) -> str:
@@ -276,7 +340,7 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
     llm = get_llm(config, temperature=1.0, capture_reasoning=False)
     llm_with_tools = llm.bind_tools(agent_tools)
 
-    _sub_llm_store = {"llm": llm_with_tools}
+    _sub_llm_store = {"llm": llm_with_tools, "raw": llm}
 
     # --- Running notebook: compact memory that survives message trimming ---
     _notebook: dict[str, Any] = {"iteration": 0, "findings": [], "files_seen": [], "notes": []}
@@ -399,7 +463,12 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
         max_retries = 3
         for attempt in range(max_retries + 1):
             try:
-                response = _sub_llm_store["llm"].invoke(messages)
+                response = _invoke_llm(
+                    _sub_llm_store["llm"],
+                    messages,
+                    config,
+                    raw_llm=_sub_llm_store["raw"],
+                )
                 break
             except Exception as e:
                 err_str = str(e).lower()
@@ -577,7 +646,7 @@ def run_sub_agent(
             )
             try:
                 raw_llm = get_llm(config, temperature=1.0, capture_reasoning=False)
-                summary_resp = raw_llm.invoke([HumanMessage(content=summary_prompt)])
+                summary_resp = _invoke_llm(raw_llm, [HumanMessage(content=summary_prompt)], config)
                 if summary_resp.content and isinstance(summary_resp.content, str) and summary_resp.content.strip():
                     final_state = summary_resp.content.strip()
                 elif isinstance(summary_resp.content, list):
@@ -670,6 +739,7 @@ class Orchestrator:
         Returns 'dispatch' or 'chat'.
         """
         # If no previous results, always dispatch (nothing to chat about)
+        self._cap_stored_history()
         previous_results = self._previous_results()
         if not previous_results:
             return "dispatch"
@@ -693,7 +763,7 @@ class Orchestrator:
             "Reply with ONLY one word: DISPATCH or CHAT"
         )
         try:
-            response = llm.invoke([HumanMessage(content=route_prompt)])
+            response = _invoke_llm(llm, [HumanMessage(content=route_prompt)], self.config)
             answer = _message_content_to_text(response.content).strip().upper()
             if answer.startswith("CHAT"):
                 return "chat"
@@ -704,6 +774,7 @@ class Orchestrator:
 
     def chat(self, user_input: str) -> str:
         """Answer conversationally using previous results as context."""
+        self._cap_stored_history()
         llm = get_llm(self.config, temperature=1.0, capture_reasoning=False)
         previous_results = self._previous_results()
         conversation_history = self._conversation_history()
@@ -741,7 +812,7 @@ class Orchestrator:
             f"suggest they phrase it as a task."
         )
         try:
-            response = llm.invoke([HumanMessage(content=chat_prompt)])
+            response = _invoke_llm(llm, [HumanMessage(content=chat_prompt)], self.config)
             answer = _message_content_to_text(response.content).strip()
         except Exception as e:
             logger.error("Chat failed: %s", e)
@@ -750,6 +821,7 @@ class Orchestrator:
         # Update conversation history
         conversation_history.append({"role": "user", "content": user_input})
         conversation_history.append({"role": "assistant", "content": answer})
+        self._cap_stored_history()
 
         return answer
 
@@ -763,6 +835,7 @@ class Orchestrator:
         Returns:
             List of sub-agent results
         """
+        self._cap_stored_history()
         self.progress.set_overall_task(user_task)
 
         # Use LLM to create an execution plan
@@ -818,7 +891,7 @@ class Orchestrator:
 
         self.results = results
         # Store results at class level so follow-up messages can reference them
-        Orchestrator._previous_results_by_project[self._scope_key()] = list(results)
+        Orchestrator._previous_results_by_project[self._scope_key()] = list(results)[-_HISTORY_LIMIT:]
         conversation_history = self._conversation_history()
         conversation_history.append(
             {"role": "user", "content": user_task}
@@ -826,6 +899,7 @@ class Orchestrator:
         conversation_history.append(
             {"role": "assistant", "content": f"[Dispatched {len(results)} sub-agents]"}
         )
+        self._cap_stored_history()
         return results
 
     def _create_plan(self, user_task: str) -> dict:
@@ -861,7 +935,7 @@ Rules:
 
 Return ONLY the JSON, no markdown formatting."""
 
-        response = llm.invoke([HumanMessage(content=plan_prompt)])
+        response = _invoke_llm(llm, [HumanMessage(content=plan_prompt)], self.config)
         content = _message_content_to_text(response.content).strip()
 
         # Parse the plan
@@ -932,12 +1006,24 @@ Return ONLY the JSON, no markdown formatting."""
                 ],
             }
 
+    def _cap_stored_history(self) -> None:
+        _trim_recent(self._previous_results())
+        _trim_recent(self._conversation_history())
+
     def _run_parallel(self, tasks: list[dict]) -> list[dict]:
         """Run multiple sub-agents in parallel using ThreadPoolExecutor."""
-        results = []
+        executor = ThreadPoolExecutor(max_workers=self.max_parallel)
+        futures = {}
+        shut_down = False
 
-        with ThreadPoolExecutor(max_workers=self.max_parallel) as executor:
-            futures = {}
+        def _shutdown(wait: bool) -> None:
+            nonlocal shut_down
+            if shut_down:
+                return
+            shut_down = True
+            executor.shutdown(wait=wait, cancel_futures=True)
+
+        try:
             for task_info in tasks:
                 agent_def = SUB_AGENT_CATALOG.get(task_info["agent"])
                 if not agent_def:
@@ -954,18 +1040,11 @@ Return ONLY the JSON, no markdown formatting."""
                 )
                 futures[future] = task_info
 
-            for future in as_completed(futures):
-                task_info = futures[future]
-                try:
-                    result = future.result(timeout=600)
-                    results.append(result)
-                except Exception as e:
-                    logger.error("Parallel task failed: %s", e)
-                    results.append({
-                        "agent": task_info["agent"],
-                        "task": task_info["task"],
-                        "result": f"Error: {e}",
-                        "success": False,
-                    })
-
-        return results
+            if not futures:
+                return []
+            results, timed_out = _collect_parallel_futures(futures, _PARALLEL_WAVE_TIMEOUT_SEC)
+            if timed_out:
+                _shutdown(wait=False)
+            return results
+        finally:
+            _shutdown(wait=False)
