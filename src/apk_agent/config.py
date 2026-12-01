@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import shutil
@@ -11,6 +12,8 @@ from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger("apk_agent.config")
 
 
 def normalize_api_base_url(url: str) -> tuple[str, list[str]]:
@@ -53,6 +56,63 @@ def normalize_api_base_url(url: str) -> tuple[str, list[str]]:
     return normalized, warnings
 
 
+def _env_int(name: str, default: int) -> int:
+    """Read an integer env var. Blank or invalid values keep *default*."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text:
+        logger.warning("%s is blank; using default %s", name, default)
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        logger.warning("%s=%r is invalid; using default %s", name, raw, default)
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean env var. Blank or invalid values keep *default*."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    text = raw.strip().lower()
+    if not text:
+        logger.warning("%s is blank; using default %s", name, default)
+        return default
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    logger.warning("%s=%r is invalid; using default %s", name, raw, default)
+    return default
+
+
+def _env_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    """Read an enum-like env var. Blank or invalid values keep *default*."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    text = raw.strip().lower()
+    if not text:
+        logger.warning("%s is blank; using default %s", name, default)
+        return default
+    aliases = {
+        "1": "true",
+        "yes": "true",
+        "on": "true",
+        "0": "false",
+        "no": "false",
+        "off": "false",
+    }
+    text = aliases.get(text, text)
+    if text not in allowed:
+        logger.warning("%s=%r is invalid; using default %s", name, raw, default)
+        return default
+    return text
+
+
 @dataclass
 class KeystoreConfig:
     """Java keystore settings for APK signing."""
@@ -91,6 +151,20 @@ class AppConfig:
 
     # Context window in tokens — set via CONTEXT_WINDOW env var, --context-window, or /context
     context_window: int = 0
+
+    # LLM transport. 0 for llm_max_output_tokens keeps the model-family default.
+    llm_connect_timeout_sec: int = 10
+    llm_read_timeout_sec: int = 180
+    llm_write_timeout_sec: int = 60
+    llm_streaming: bool = True
+    llm_first_token_timeout_sec: int = 180
+    llm_stream_idle_timeout_sec: int = 90
+    llm_total_deadline_sec: int = 1800
+    llm_call_deadline_sec: int = 600
+    llm_max_retries: int = 3
+    llm_max_output_tokens: int = 32768
+    llm_enable_thinking: str = "auto"
+    llm_inject_reasoning_content: bool = True
 
     # Telegram bot bridge
     telegram_bot_token: str = ""
@@ -140,12 +214,26 @@ class AppConfig:
                 key_alias=os.getenv("KEY_ALIAS", "androiddebugkey"),
                 key_password=os.getenv("KEY_PASSWORD", "android"),
             ),
-            max_apk_size_mb=int(os.getenv("MAX_APK_SIZE_MB", "200")),
-            context_window=int(os.getenv("CONTEXT_WINDOW", "0")),
+            max_apk_size_mb=_env_int("MAX_APK_SIZE_MB", 200),
+            context_window=_env_int("CONTEXT_WINDOW", 0),
+            llm_connect_timeout_sec=_env_int("LLM_CONNECT_TIMEOUT_SEC", 10),
+            llm_read_timeout_sec=_env_int("LLM_READ_TIMEOUT_SEC", 180),
+            llm_write_timeout_sec=_env_int("LLM_WRITE_TIMEOUT_SEC", 60),
+            llm_streaming=_env_bool("LLM_STREAMING", True),
+            llm_first_token_timeout_sec=_env_int("LLM_FIRST_TOKEN_TIMEOUT_SEC", 180),
+            llm_stream_idle_timeout_sec=_env_int("LLM_STREAM_IDLE_TIMEOUT_SEC", 90),
+            llm_total_deadline_sec=_env_int("LLM_TOTAL_DEADLINE_SEC", 1800),
+            llm_call_deadline_sec=_env_int("LLM_CALL_DEADLINE_SEC", 600),
+            llm_max_retries=_env_int("LLM_MAX_RETRIES", 3),
+            llm_max_output_tokens=_env_int("LLM_MAX_OUTPUT_TOKENS", 32768),
+            llm_enable_thinking=_env_choice(
+                "LLM_ENABLE_THINKING", "auto", ("auto", "true", "false")
+            ),
+            llm_inject_reasoning_content=_env_bool("LLM_INJECT_REASONING_CONTENT", True),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_allowed_chat_ids=tuple(allowed_chat_ids),
             telegram_auto_start=os.getenv("TELEGRAM_AUTO_START", "false").lower() in ("true", "1", "yes"),
-            telegram_poll_timeout_sec=max(5, int(os.getenv("TELEGRAM_POLL_TIMEOUT_SEC", "30"))),
+            telegram_poll_timeout_sec=max(5, _env_int("TELEGRAM_POLL_TIMEOUT_SEC", 30)),
         )
         return cfg
 
