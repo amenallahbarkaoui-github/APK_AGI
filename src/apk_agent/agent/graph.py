@@ -23,10 +23,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -50,13 +51,27 @@ from apk_agent.agent.tools_def import (
 )
 from apk_agent.compactor import Compactor, count_message_tokens
 from apk_agent.config import AppConfig
-from apk_agent.llm.provider import get_llm, is_quota_exhausted_error, is_retryable_api_error
+from apk_agent.llm.provider import (
+    LLMCancelled,
+    budget_for_prompt,
+    get_llm,
+    invoke_with_deadline,
+    is_quota_exhausted_error,
+    is_retryable_api_error,
+    stream_with_deadlines,
+)
 from apk_agent.workspace import Project
 
 logger = logging.getLogger("apk_agent.graph")
 
 # Module-level compactor instance (initialised in build_graph)
 _compactor: Compactor | None = None
+_llm_config: AppConfig | None = None
+_session_cancel_event = threading.Event()
+_model_chunk_hook: Callable[[int, str], None] | None = None
+_model_phase_hook: Callable[..., None] | None = None
+_RETRY_BACKOFF_SEC = (5, 10, 20)
+_MAX_OUTPUT_BUDGET = 65_536
 
 # ---------------------------------------------------------------------------
 # Tool call loop detector — prevents infinite repeated tool calls
@@ -198,6 +213,246 @@ def _select_patch_registry_entries(registry: list[dict[str, Any]]) -> list[dict[
     return selected
 
 
+def get_session_cancel_event() -> threading.Event:
+    """Return the session cancel event shared by the CLI and model calls."""
+    return _session_cancel_event
+
+
+def request_model_cancel() -> None:
+    """Ask the in-flight model call to stop."""
+    _session_cancel_event.set()
+
+
+def clear_model_cancel() -> None:
+    """Clear a previous cancel so the next turn can call the model."""
+    _session_cancel_event.clear()
+
+
+def set_model_stream_hooks(on_chunk=None, on_phase=None) -> None:
+    """Install front-end callbacks for streamed tokens and phase labels.
+
+    ``on_chunk(tokens, text_delta)`` and ``on_phase(label, restart)``.
+    """
+    global _model_chunk_hook, _model_phase_hook
+    _model_chunk_hook = on_chunk
+    _model_phase_hook = on_phase
+
+
+def _report_model_phase(label: str, restart: bool = False) -> None:
+    hook = _model_phase_hook
+    if hook is None:
+        return
+    try:
+        hook(label, restart)
+    except TypeError:
+        try:
+            hook(label)
+        except Exception:
+            logger.debug("model phase hook failed", exc_info=True)
+    except Exception:
+        logger.debug("model phase hook failed", exc_info=True)
+
+
+def _message_text(message: Any) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text") or ""
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return "" if content is None else str(content)
+
+
+def _finish_reason(message: Any) -> str:
+    meta = getattr(message, "response_metadata", None) or {}
+    if not isinstance(meta, dict):
+        return ""
+    return str(meta.get("finish_reason") or meta.get("stop_reason") or "")
+
+
+def _tool_call_args_valid(tool_call: Any) -> bool:
+    if not isinstance(tool_call, dict):
+        return False
+    if not str(tool_call.get("name") or "").strip():
+        return False
+    args = tool_call.get("args")
+    if isinstance(args, dict):
+        return True
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except (json.JSONDecodeError, ValueError):
+            return False
+        return isinstance(parsed, dict)
+    return False
+
+
+def _raw_tool_arguments_invalid(message: Any) -> bool:
+    kwargs = getattr(message, "additional_kwargs", None) or {}
+    for tool_call in kwargs.get("tool_calls") or []:
+        if not isinstance(tool_call, dict):
+            continue
+        function = tool_call.get("function") or {}
+        raw = function.get("arguments")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return True
+        if not isinstance(parsed, dict):
+            return True
+    return False
+
+
+def _has_complete_tool_calls(message: Any) -> bool:
+    calls = list(getattr(message, "tool_calls", None) or [])
+    if not calls:
+        return False
+    return all(_tool_call_args_valid(tool_call) for tool_call in calls)
+
+
+def _has_truncated_tool_calls(message: Any) -> bool:
+    invalid = list(getattr(message, "invalid_tool_calls", None) or [])
+    if invalid:
+        return True
+    calls = list(getattr(message, "tool_calls", None) or [])
+    if any(not _tool_call_args_valid(tool_call) for tool_call in calls):
+        return True
+    return _raw_tool_arguments_invalid(message)
+
+
+def _without_truncated_tools(message: AIMessage) -> AIMessage:
+    if _has_complete_tool_calls(message) and not list(getattr(message, "invalid_tool_calls", None) or []):
+        return message
+    text = _message_text(message).strip()
+    if not text:
+        text = (
+            "Model call failed: tool call arguments were cut off. "
+            "Send your message again or /retry."
+        )
+    return AIMessage(content=text)
+
+
+def _output_budget(messages: list, multiplier: int = 1) -> int:
+    if _llm_config is None:
+        base = 32_768
+    else:
+        base = budget_for_prompt(_llm_config, count_message_tokens(messages))
+    if multiplier <= 1:
+        return base
+    return min(_MAX_OUTPUT_BUDGET, max(base, base * multiplier))
+
+
+def _bind_output_budget(runnable: Any, budget: int) -> Any:
+    bind = getattr(runnable, "bind", None)
+    if bind is None:
+        return runnable
+    return bind(max_tokens=int(budget))
+
+
+def _invoke_model(messages: list, budget: int) -> AIMessage:
+    from apk_agent.agent.graph import _llm_with_tools, _raw_llm
+
+    if _llm_with_tools is None:
+        raise RuntimeError("LLM is not initialized")
+    cfg = _llm_config
+    streaming = True if cfg is None else bool(getattr(cfg, "llm_streaming", True))
+    runnable = _bind_output_budget(_llm_with_tools, budget)
+    raw_llm = _raw_llm if _raw_llm is not None else _llm_with_tools
+    _report_model_phase("waiting for first token")
+    if streaming and callable(getattr(runnable, "stream", None)):
+        return stream_with_deadlines(
+            runnable,
+            messages,
+            llm=raw_llm,
+            first_token_sec=float(getattr(cfg, "llm_first_token_timeout_sec", 180) or 180),
+            idle_sec=float(getattr(cfg, "llm_stream_idle_timeout_sec", 90) or 90),
+            total_sec=float(getattr(cfg, "llm_total_deadline_sec", 1800) or 1800),
+            cancel_event=_session_cancel_event,
+            on_chunk=_model_chunk_hook,
+        )
+    return invoke_with_deadline(
+        runnable,
+        messages,
+        llm=raw_llm,
+        deadline_sec=float(getattr(cfg, "llm_call_deadline_sec", 600) or 600),
+        cancel_event=_session_cancel_event,
+    )
+
+
+def _continue_truncated_text(messages: list, response: AIMessage, budget: int) -> AIMessage:
+    del budget
+    follow = list(messages) + [
+        response,
+        HumanMessage(
+            content=(
+                "[SYSTEM] Your previous reply was cut off because it reached the output limit. "
+                "Continue from the exact point you stopped. Do not repeat text already sent."
+            )
+        ),
+    ]
+    continuation = _invoke_model(follow, _output_budget(messages, multiplier=2))
+    if _has_truncated_tool_calls(continuation):
+        continuation = _without_truncated_tools(continuation)
+    merged = _message_text(response) + _message_text(continuation)
+    if _has_complete_tool_calls(continuation) and not _has_truncated_tool_calls(continuation):
+        continuation.content = merged
+        return continuation
+    return AIMessage(
+        content=merged,
+        response_metadata=dict(getattr(continuation, "response_metadata", None) or {}),
+        usage_metadata=getattr(continuation, "usage_metadata", None),
+    )
+
+
+def _retry_truncated_tool_call(messages: list, budget: int) -> AIMessage:
+    del budget
+    retried = _invoke_model(messages, _output_budget(messages, multiplier=2))
+    if _has_truncated_tool_calls(retried):
+        return _without_truncated_tools(retried)
+    return retried
+
+
+def _apply_length_limit(messages: list, response: AIMessage, budget: int) -> AIMessage:
+    truncated = _has_truncated_tool_calls(response)
+    complete = _has_complete_tool_calls(response)
+    if _finish_reason(response) == "length":
+        if complete and not truncated:
+            return response
+        if truncated:
+            return _retry_truncated_tool_call(messages, budget)
+        return _continue_truncated_text(messages, response, budget)
+    if truncated:
+        return _retry_truncated_tool_call(messages, budget)
+    return response
+
+
+def _model_failure_message(error: BaseException) -> AIMessage:
+    reason = str(error).strip() or error.__class__.__name__
+    if len(reason) > 300:
+        reason = reason[:300]
+    return AIMessage(
+        content=f"Model call failed: {reason}. Send your message again or /retry."
+    )
+
+
+def _retry_limit() -> int:
+    if _llm_config is None:
+        return 3
+    try:
+        return max(0, int(_llm_config.llm_max_retries))
+    except (TypeError, ValueError):
+        return 3
+
+
 # ---------------------------------------------------------------------------
 # Graph node functions
 # ---------------------------------------------------------------------------
@@ -209,7 +464,7 @@ def agent_node(state: AgentState) -> dict:
     Also checks for auto-compact: if the conversation exceeds the token
     threshold, it compacts old messages into a summary before calling the LLM.
     """
-    from apk_agent.agent.graph import _llm_with_tools, _compactor  # noqa: lazy ref
+    from apk_agent.agent.graph import _compactor  # noqa: lazy ref
     from apk_agent.agent.orchestrator import _sanitize_messages
     from langchain_core.messages import RemoveMessage
 
@@ -448,6 +703,7 @@ def agent_node(state: AgentState) -> dict:
 
     # --- Auto-compact check ---
     if _compactor is not None and _compactor.should_compact(messages):
+        _report_model_phase("compacting context")
         logger.info(
             "Context too large (~%d tokens). Running auto-compact...",
             _compactor.last_token_count,
@@ -572,13 +828,22 @@ def agent_node(state: AgentState) -> dict:
         or (msg.tool_call_id and msg.tool_call_id in _valid_tc_ids)
     ]
 
-    # Retry with exponential backoff for transient API errors
-    max_retries = 3
+    # Retry with exponential backoff for transient API errors.
+    # Final failure returns an AIMessage so the turn ends instead of raising.
+    max_retries = _retry_limit()
+    response = None
+    last_error: BaseException | None = None
+    budget = _output_budget(messages)
     for attempt in range(max_retries + 1):
         try:
-            response = _llm_with_tools.invoke(messages)
+            if _session_cancel_event.is_set():
+                raise LLMCancelled()
+            produced = _invoke_model(messages, budget)
+            produced = _apply_length_limit(messages, produced, budget)
+            response = produced
             break
         except Exception as e:
+            last_error = e
             err_str = str(e).lower()
             is_retryable = is_retryable_api_error(e)
             # On "tool_call_id is not found" errors, re-sanitize to drop orphans
@@ -615,16 +880,26 @@ def agent_node(state: AgentState) -> dict:
                         "Now proceed with your task using a different approach."
                     )
                 ))
+            if isinstance(e, LLMCancelled) or _session_cancel_event.is_set():
+                break
             if is_quota_exhausted_error(e):
                 logger.error("API quota exhausted — stopping retries: %s", str(e)[:160])
-            if not is_retryable or attempt >= max_retries:
+            if not is_retryable:
                 raise
-            wait = 2 ** attempt * 5  # 5s, 10s, 20s
+            if attempt >= max_retries:
+                break
+            wait = _RETRY_BACKOFF_SEC[min(attempt, len(_RETRY_BACKOFF_SEC) - 1)]
+            _report_model_phase(f"retrying model ({attempt + 1}/{max_retries})", restart=True)
             logger.warning(
                 "API error (attempt %d/%d): %s — retrying in %ds...",
                 attempt + 1, max_retries, str(e)[:120], wait,
             )
-            time.sleep(wait)
+            if _session_cancel_event.wait(wait):
+                last_error = LLMCancelled()
+                break
+    if response is None:
+        logger.error("Model call failed: %s", last_error)
+        response = _model_failure_message(last_error or RuntimeError("unknown error"))
 
     # --- Tool call loop detection ---
     # Check if the LLM is repeating the same tools with same args
@@ -2031,7 +2306,7 @@ def build_graph(config: AppConfig, project: Project, checkpointer=None):
 
     Returns (compiled_graph, checkpointer).
     """
-    global _llm_with_tools, _raw_llm, _compactor
+    global _llm_with_tools, _raw_llm, _compactor, _llm_config
 
     # Reset loop detector for fresh session
     thread_id = project.id or "__default__"
@@ -2042,6 +2317,8 @@ def build_graph(config: AppConfig, project: Project, checkpointer=None):
 
     # Set tool context
     set_tool_context(config, project)
+    _llm_config = config
+    clear_model_cancel()
 
     # Create LLM with tools bound
     llm = get_llm(config)
