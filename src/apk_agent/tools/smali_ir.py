@@ -34,6 +34,7 @@ from typing import Any, Sequence
 
 from apk_agent.parallelism import recommended_file_scan_workers
 from apk_agent.progress import ToolCancelled, check_cancelled
+from apk_agent.tools.index_cache import atomic_replace
 
 _log = logging.getLogger(__name__)
 _POOL_CHUNK = 200
@@ -373,6 +374,9 @@ class SmaliIndex:
         self.total_files: int = 0
         self.total_instructions: int = 0
         self.built_at: float = 0.0
+        self.failed_files: int = 0
+        self.skipped_files: int = 0
+        self.fingerprint: str = ""
 
     # ---- query helpers ----
 
@@ -1273,6 +1277,25 @@ def _merge_class(index: SmaliIndex, cls: SmaliClass) -> None:
             index.field_accessors[field_ref].append(method.full_signature)
 
 
+def _norm_rel_path(value: str) -> str:
+    return str(value or "").replace("\\", "/")
+
+
+def replace_parsed_class(index: SmaliIndex, cls: SmaliClass) -> None:
+    """Replace one class in an existing index and rebuild derived lookups."""
+    target_path = _norm_rel_path(cls.file_path)
+    drop = [
+        name
+        for name, existing in index.classes.items()
+        if name == cls.name or (target_path and _norm_rel_path(getattr(existing, "file_path", "")) == target_path)
+    ]
+    for name in drop:
+        index.classes.pop(name, None)
+    index.classes[cls.name] = cls
+    _rebuild_auxiliary_indices(index)
+    index.built_at = time.time()
+
+
 def _normalize_loaded_index(index: SmaliIndex) -> SmaliIndex:
     """Backfill newer SmaliIndex/IR fields for older persisted pickles."""
     if not hasattr(index, "classes"):
@@ -1297,6 +1320,12 @@ def _normalize_loaded_index(index: SmaliIndex) -> SmaliIndex:
         index.total_instructions = 0
     if not hasattr(index, "built_at"):
         index.built_at = 0.0
+    if not hasattr(index, "failed_files"):
+        index.failed_files = 0
+    if not hasattr(index, "skipped_files"):
+        index.skipped_files = 0
+    if not hasattr(index, "fingerprint"):
+        index.fingerprint = ""
 
     for cls in index.classes.values():
         if not hasattr(cls, "fields"):
@@ -1550,15 +1579,40 @@ def _build_semantic_summary(index: SmaliIndex, apktool_dir: str | Path | None = 
 # Persistence
 # ---------------------------------------------------------------------------
 
+def _incomplete_file_count(index: SmaliIndex) -> tuple[int, int]:
+    try:
+        failed = int(getattr(index, "failed_files", 0) or 0)
+    except (TypeError, ValueError):
+        failed = 0
+    try:
+        skipped = int(getattr(index, "skipped_files", 0) or 0)
+    except (TypeError, ValueError):
+        skipped = 0
+    return failed, skipped
+
+
 def save_index(index: SmaliIndex, output_path: str | Path) -> dict:
     """Persist index to a pickle file."""
     output_path = Path(output_path)
+    failed, skipped = _incomplete_file_count(index)
+    if failed > 0 or skipped > 0:
+        return {
+            "success": False,
+            "kept_previous": output_path.is_file(),
+            "path": str(output_path),
+            "error": "Refusing to persist a SmaliIndex built with failed files.",
+            "failed_files": failed,
+            "skipped_files": skipped,
+            "classes": len(index.classes),
+            "methods": len(index.methods),
+            "strings": len(index.string_index),
+        }
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    temp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
     try:
         with open(temp_path, "wb") as f:
             pickle.dump(index, f, protocol=pickle.HIGHEST_PROTOCOL)
-        temp_path.replace(output_path)
+        atomic_replace(temp_path, output_path)
     except MemoryError:
         try:
             temp_path.unlink(missing_ok=True)
@@ -1574,6 +1628,12 @@ def save_index(index: SmaliIndex, output_path: str | Path) -> dict:
             "methods": len(index.methods),
             "strings": len(index.string_index),
         }
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     size_kb = output_path.stat().st_size / 1024
     return {
         "success": True,

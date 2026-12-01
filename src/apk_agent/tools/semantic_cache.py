@@ -42,11 +42,31 @@ def _index_signature(index) -> tuple[Any, ...]:
     classes = getattr(index, "classes", {}) or {}
     methods = getattr(index, "methods", {}) or {}
     return (
+        str(getattr(index, "fingerprint", "") or ""),
         id(index),
         float(getattr(index, "built_at", 0.0) or 0.0),
         len(classes),
         len(methods),
     )
+
+
+_SLOT_ENTRY_CAP = 32
+
+
+def _cache_put(cache: dict, key: tuple, value: Any, limit: int = _SLOT_ENTRY_CAP) -> Any:
+    if key in cache:
+        cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > limit:
+        oldest = next(iter(cache))
+        if oldest == key and len(cache) == 1:
+            break
+        cache.pop(oldest, None)
+    return value
+
+
+def _copy_architecture_context(context: dict[str, Any]) -> dict[str, Any]:
+    return copy.deepcopy(context)
 
 
 def _best_cached_result(
@@ -267,7 +287,7 @@ def get_cached_semantic_architecture(index, *, focus_hint: str = "", max_per_rol
 
     cached_result = _best_cached_result(cache, index_signature, normalized_focus_hint, int(max_per_role))
     if cached_result is not None:
-        cache[key] = _trim_semantic_architecture(cached_result, int(max_per_role))
+        _cache_put(cache, key, _trim_semantic_architecture(cached_result, int(max_per_role)))
         if progress_callback is not None:
             architecture_layers = cache[key].get("architecture_layers", {}) if isinstance(cache[key], dict) else {}
             ranked_role_hits = sum(len(items) for items in architecture_layers.values() if isinstance(items, list))
@@ -276,13 +296,13 @@ def get_cached_semantic_architecture(index, *, focus_hint: str = "", max_per_rol
 
     from apk_agent.tools.semantic_architecture import map_semantic_architecture
 
-    cache[key] = _invoke_with_optional_progress_callback(
+    _cache_put(cache, key, _invoke_with_optional_progress_callback(
         map_semantic_architecture,
         index,
         focus_hint=normalized_focus_hint,
         max_per_role=max_per_role,
         progress_callback=progress_callback,
-    )
+    ))
     return cache[key]
 
 
@@ -297,7 +317,7 @@ def get_cached_hidden_state_model(index, *, focus_hint: str = "", max_candidates
     if key not in cache:
         cached_result = _best_cached_result(cache, index_signature, normalized_focus_hint, int(max_candidates))
         if cached_result is not None and _hidden_state_schema_matches(cached_result):
-            cache[key] = _trim_hidden_state_model(cached_result, int(max_candidates))
+            _cache_put(cache, key, _trim_hidden_state_model(cached_result, int(max_candidates)))
     if key in cache and not _hidden_state_schema_matches(cache[key]):
         cache.pop(key, None)
     if key in cache:
@@ -311,13 +331,13 @@ def get_cached_hidden_state_model(index, *, focus_hint: str = "", max_candidates
     if key not in cache:
         from apk_agent.tools.state_model_recovery import recover_hidden_state_model
 
-        cache[key] = _invoke_with_optional_progress_callback(
+        _cache_put(cache, key, _invoke_with_optional_progress_callback(
             recover_hidden_state_model,
             index,
             focus_hint=normalized_focus_hint,
             max_candidates=max_candidates,
             progress_callback=progress_callback,
-        )
+        ))
     return cache[key]
 
 
@@ -332,11 +352,11 @@ def get_cached_guard_surface_profile(index, *, focus_hint: str = "", max_cluster
     if key not in cache:
         cached_result = _best_cached_result(cache, index_signature, normalized_focus_hint, int(max_clusters))
         if cached_result is not None:
-            cache[key] = _trim_guard_surface_profile(cached_result, int(max_clusters))
+            _cache_put(cache, key, _trim_guard_surface_profile(cached_result, int(max_clusters)))
     if key not in cache:
         from apk_agent.tools.guard_surface_profiler import profile_guard_and_revalidation_surface
 
-        cache[key] = profile_guard_and_revalidation_surface(index, focus_hint=normalized_focus_hint, max_clusters=max_clusters)
+        _cache_put(cache, key, profile_guard_and_revalidation_surface(index, focus_hint=normalized_focus_hint, max_clusters=max_clusters))
     return cache[key]
 
 
@@ -368,7 +388,7 @@ def get_cached_architecture_context(index, *, focus_terms: set[str] | None = Non
     if key in cache:
         summary = cache[key].get("summary", {}) if isinstance(cache[key], dict) else {}
         _emit_progress(100, f"Using cached architecture context: {summary.get('recovered_state_fields', 0)} state fields, {summary.get('guard_methods', 0)} guard methods")
-        return cache[key]
+        return _copy_architecture_context(cache[key])
 
     focus_hint = ",".join(normalized_focus_terms)
     if normalized_focus_terms:
@@ -457,6 +477,6 @@ def get_cached_architecture_context(index, *, focus_terms: set[str] | None = Non
             "revalidation_classes": len(revalidation_classes),
         },
     }
-    cache[key] = context
+    _cache_put(cache, key, context)
     _emit_progress(100, f"Architecture context ready: {len(state_fields)} state fields, {len(guard_methods)} guard methods, {len(revalidation_classes)} revalidation classes")
-    return context
+    return _copy_architecture_context(context)

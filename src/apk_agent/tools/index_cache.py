@@ -19,6 +19,7 @@ import logging
 import multiprocessing
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
@@ -30,6 +31,189 @@ from apk_agent.progress import ToolCancelled, check_cancelled
 _log = logging.getLogger(__name__)
 _POOL_CHUNK = 200
 _POOL_STALL_SEC = 180
+_FINGERPRINT_CACHE: dict[str, tuple[int, str]] = {}
+_FINGERPRINT_LOCK = threading.Lock()
+
+
+def _is_sharing_violation(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) == 32
+
+
+def atomic_replace(src: str | Path, dest: str | Path) -> None:
+    """Replace dest with src, retrying Windows sharing violations."""
+    source = Path(src)
+    target = Path(dest)
+    for attempt in range(10):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if not _is_sharing_violation(exc) or attempt == 9:
+                raise
+            time.sleep(0.2)
+
+
+def atomic_write_bytes(path: str | Path, data: bytes) -> None:
+    """Write bytes via a temp file and atomic replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        atomic_replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: str | Path, text: str, encoding: str = "utf-8") -> None:
+    """Write text via a temp file and atomic replace."""
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+def _is_smali_root_name(name: str) -> bool:
+    return name == "smali" or name.startswith("smali_")
+
+
+def clear_smali_tree_fingerprint_cache(apktool_dir: str | Path | None = None) -> None:
+    """Drop cached smali fingerprints. Pass no path to clear every entry."""
+    with _FINGERPRINT_LOCK:
+        if apktool_dir is None:
+            _FINGERPRINT_CACHE.clear()
+            return
+        path = Path(apktool_dir)
+        keys = {str(path)}
+        try:
+            if path.exists():
+                keys.add(str(path.resolve()))
+        except OSError:
+            pass
+        for key in keys:
+            _FINGERPRINT_CACHE.pop(key, None)
+
+
+def _directory_mtime_ns(path: Path) -> int:
+    try:
+        if path.exists():
+            return path.stat().st_mtime_ns
+    except OSError:
+        pass
+    return 0
+
+
+def _fingerprint_key(path: Path) -> str:
+    try:
+        if path.exists():
+            return str(path.resolve())
+    except OSError:
+        pass
+    return str(path)
+
+
+def smali_tree_fingerprint(apktool_dir: str | Path) -> str:
+    """Hash smali paths, sizes, and mtimes. Cached while the directory mtime is unchanged."""
+    root = Path(apktool_dir)
+    key = _fingerprint_key(root)
+    dir_mtime = _directory_mtime_ns(root)
+    with _FINGERPRINT_LOCK:
+        cached = _FINGERPRINT_CACHE.get(key)
+        if cached is not None and cached[0] == dir_mtime:
+            return cached[1]
+
+    digest = hashlib.sha1()
+    if root.is_dir():
+        files: list[Path] = []
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            children = []
+        smali_dirs = [child for child in children if child.is_dir() and _is_smali_root_name(child.name)]
+        for smali_dir in smali_dirs:
+            try:
+                files.extend(smali_dir.rglob("*.smali"))
+            except OSError:
+                continue
+        for smali_file in sorted(files, key=lambda item: item.as_posix().lower()):
+            try:
+                stat = smali_file.stat()
+                rel = smali_file.relative_to(root).as_posix()
+            except OSError:
+                continue
+            digest.update(rel.encode("utf-8", errors="ignore"))
+            digest.update(f":{stat.st_size}:{stat.st_mtime_ns};".encode("utf-8"))
+    fingerprint = digest.hexdigest()
+    with _FINGERPRINT_LOCK:
+        _FINGERPRINT_CACHE[key] = (dir_mtime, fingerprint)
+    return fingerprint
+
+
+def _apktool_root_for(path: Path) -> Path | None:
+    current = path if path.is_dir() else path.parent
+    for _level in range(8):
+        try:
+            if current.is_dir() and not _is_smali_root_name(current.name):
+                for child in current.iterdir():
+                    if child.is_dir() and _is_smali_root_name(child.name):
+                        return current
+        except OSError:
+            pass
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def _direct_tree_fingerprint(root: Path) -> str:
+    key = "direct:" + _fingerprint_key(root)
+    dir_mtime = _directory_mtime_ns(root)
+    with _FINGERPRINT_LOCK:
+        cached = _FINGERPRINT_CACHE.get(key)
+        if cached is not None and cached[0] == dir_mtime:
+            return cached[1]
+
+    digest = hashlib.sha1()
+    if root.is_file():
+        try:
+            stat = root.stat()
+            digest.update(f"{root.name}:{stat.st_size}:{stat.st_mtime_ns};".encode("utf-8"))
+        except OSError:
+            pass
+    elif root.is_dir():
+        paths: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if name not in {"__pycache__", ".git"}]
+            for fname in filenames:
+                paths.append(Path(dirpath) / fname)
+        for fpath in sorted(paths, key=lambda item: item.as_posix().lower()):
+            try:
+                stat = fpath.stat()
+                rel = fpath.relative_to(root).as_posix()
+            except OSError:
+                continue
+            digest.update(rel.encode("utf-8", errors="ignore"))
+            digest.update(f":{stat.st_size}:{stat.st_mtime_ns};".encode("utf-8"))
+    fingerprint = digest.hexdigest()
+    with _FINGERPRINT_LOCK:
+        _FINGERPRINT_CACHE[key] = (dir_mtime, fingerprint)
+    return fingerprint
+
+
+def search_roots_fingerprint(dirs) -> str:
+    """Stable fingerprint for the directories a search is about to scan."""
+    pieces: list[str] = []
+    for raw in dirs or []:
+        path = Path(str(raw))
+        anchor = path if path.is_dir() else path.parent
+        apk_root = _apktool_root_for(anchor)
+        if apk_root is not None:
+            pieces.append(smali_tree_fingerprint(apk_root))
+        else:
+            pieces.append(_direct_tree_fingerprint(path))
+    return hashlib.sha1("|".join(pieces).encode("utf-8")).hexdigest()
 
 # ---------------------------------------------------------------------------
 # Regex patterns
@@ -350,11 +534,33 @@ def _class_to_package(class_name: str) -> str:
 # Save / Load index
 # ---------------------------------------------------------------------------
 
+def _failed_or_skipped_files(index: dict) -> int:
+    stats = index.get("stats") or {}
+    try:
+        return int(stats.get("failed_or_skipped_files") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def save_index(index: dict, output_path: Path) -> dict:
     """Save code index to JSON file."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
+    output_path = Path(output_path)
+    failed = _failed_or_skipped_files(index)
+    stats = index.get("stats") or {}
+    if failed > 0:
+        return {
+            "success": False,
+            "kept_previous": output_path.is_file(),
+            "path": str(output_path),
+            "error": "Refusing to persist a code index built with failed files.",
+            "failed_or_skipped_files": failed,
+            "classes": stats.get("total_classes", 0),
+            "methods": stats.get("total_methods", 0),
+            "packages": stats.get("total_packages", 0),
+            "strings": stats.get("total_unique_strings", 0),
+        }
+    payload = json.dumps(index, ensure_ascii=False, separators=(",", ":"))
+    atomic_write_text(output_path, payload)
     size_kb = output_path.stat().st_size / 1024
     return {
         "success": True,
@@ -583,9 +789,10 @@ class SearchCache:
                 self._cache = {}
 
     def _save(self):
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.cache_path, "w", encoding="utf-8") as f:
-            json.dump(self._cache, f, ensure_ascii=False, separators=(",", ":"))
+        atomic_write_text(
+            self.cache_path,
+            json.dumps(self._cache, ensure_ascii=False, separators=(",", ":")),
+        )
 
     def _make_key(self, tool_name: str, args: dict) -> str:
         """Create a stable cache key from tool name + args."""

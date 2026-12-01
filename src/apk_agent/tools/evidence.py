@@ -14,10 +14,13 @@ The agent can:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_EVIDENCE_LOCK = threading.Lock()
 
 
 def _evidence_file(project_path: str | Path) -> Path:
@@ -56,21 +59,25 @@ def save_evidence(
         entry["raw_data"] = raw_data
 
     ef = _evidence_file(project_path)
-    ef.parent.mkdir(parents=True, exist_ok=True)
-    with open(ef, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with _EVIDENCE_LOCK:
+        ef.parent.mkdir(parents=True, exist_ok=True)
+        with open(ef, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        total = _count_lines(ef)
 
-    return {"success": True, "evidence_id": entry["id"], "total": _count_lines(ef)}
+    return {"success": True, "evidence_id": entry["id"], "total": total}
 
 
 def load_evidence(project_path: str | Path, category: str = "", severity: str = "") -> dict:
     """Load all saved evidence, optionally filtered by category/severity."""
     ef = _evidence_file(project_path)
-    if not ef.is_file():
-        return {"success": True, "count": 0, "evidence": []}
+    with _EVIDENCE_LOCK:
+        if not ef.is_file():
+            return {"success": True, "count": 0, "evidence": []}
+        raw_lines = ef.read_text(encoding="utf-8").strip().splitlines()
 
     entries = []
-    for line in ef.read_text(encoding="utf-8").strip().splitlines():
+    for line in raw_lines:
         try:
             entry = json.loads(line)
             if category and entry.get("category") != category:
@@ -87,12 +94,14 @@ def load_evidence(project_path: str | Path, category: str = "", severity: str = 
 def search_evidence(project_path: str | Path, query: str) -> dict:
     """Search within saved evidence by keyword."""
     ef = _evidence_file(project_path)
-    if not ef.is_file():
-        return {"success": True, "count": 0, "results": []}
+    with _EVIDENCE_LOCK:
+        if not ef.is_file():
+            return {"success": True, "count": 0, "results": []}
+        raw_lines = ef.read_text(encoding="utf-8").strip().splitlines()
 
     query_lower = query.lower()
     results = []
-    for line in ef.read_text(encoding="utf-8").strip().splitlines():
+    for line in raw_lines:
         try:
             entry = json.loads(line)
             searchable = json.dumps(entry, ensure_ascii=False).lower()
@@ -107,15 +116,17 @@ def search_evidence(project_path: str | Path, query: str) -> dict:
 def get_evidence_summary(project_path: str | Path) -> dict:
     """Get a compact summary of all evidence — counts by category and severity."""
     ef = _evidence_file(project_path)
-    if not ef.is_file():
-        return {"success": True, "total": 0, "by_category": {}, "by_severity": {}, "critical_findings": []}
+    with _EVIDENCE_LOCK:
+        if not ef.is_file():
+            return {"success": True, "total": 0, "by_category": {}, "by_severity": {}, "critical_findings": []}
+        raw_lines = ef.read_text(encoding="utf-8").strip().splitlines()
 
     by_cat: dict[str, int] = {}
     by_sev: dict[str, int] = {}
     critical: list[dict] = []
     total = 0
 
-    for line in ef.read_text(encoding="utf-8").strip().splitlines():
+    for line in raw_lines:
         try:
             entry = json.loads(line)
             total += 1

@@ -7,6 +7,7 @@ All tools are wrapped with error recovery — they never crash the agent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -90,6 +91,45 @@ _CACHEABLE_TOOLS = frozenset({
     "map_dex_topology",
     "extract_dependency_graph",
 })
+_TOOL_CACHE_MAX_ENTRIES = 200
+_TOOL_CACHE_MAX_BYTES = 50 * 1024 * 1024
+_CACHE_PART_HASH_LEN = 400
+_MUTATING_TOOLS = frozenset({
+    "apktool_decompile",
+    "inject_smali_code",
+    "generate_constructor_override",
+    "inject_startup_hook",
+    "batch_patch_methods",
+    "patch_shared_prefs_reads",
+    "restore_smali_backup",
+    "patch_binary_hex",
+    "apply_dart_aot_patch",
+    "patch_binary_strings",
+    "auto_patch_bypass",
+    "patch_flutter_ssl",
+    "inject_network_security_config",
+    "patch_manifest_security",
+    "rename_package_identity",
+    "remove_ads",
+    "inject_runtime_menu_scaffold",
+    "patch_api_response_flow",
+    "inject_runtime_override_layer",
+    "apply_smali_patch",
+    "apply_text_patch",
+    "write_file",
+})
+_DERIVED_RUNTIME_SLOTS = (
+    "code_graph",
+    "code_index",
+    "smali_index",
+    "app_knowledge_pack",
+    "behavior_graph_pack",
+    "source_of_truth_pack",
+    "semantic_architecture_cache",
+    "hidden_state_model_cache",
+    "guard_surface_profile_cache",
+    "architecture_context_cache",
+)
 
 
 def set_tool_context(config, project) -> None:
@@ -116,24 +156,241 @@ def set_tool_context(config, project) -> None:
 
 
 def invalidate_graph_caches() -> None:
-    """Clear graph/index-derived runtime caches.
+    """Clear graph/index-derived runtime caches and on-disk artifacts.
 
     Kept as a compatibility helper for older graph/orchestrator code paths that
     still import this symbol directly from tools_def.
     """
     _tool_cache.clear()
-    clear_runtime_slots(
-        "code_graph",
-        "code_index",
-        "smali_index",
-        "app_knowledge_pack",
-        "behavior_graph_pack",
-        "source_of_truth_pack",
-        "semantic_architecture_cache",
-        "hidden_state_model_cache",
-        "guard_surface_profile_cache",
-        "architecture_context_cache",
-    )
+    clear_runtime_slots(*_DERIVED_RUNTIME_SLOTS)
+    try:
+        from apk_agent.tools.index_cache import clear_smali_tree_fingerprint_cache
+        clear_smali_tree_fingerprint_cache()
+    except Exception:
+        pass
+    try:
+        from apk_agent.tools.advanced_search import clear_smart_search_cache
+        clear_smart_search_cache()
+    except Exception:
+        pass
+    try:
+        _discard_persisted_artifacts()
+    except Exception:
+        pass
+
+
+def _current_smali_fingerprint() -> str:
+    try:
+        apk_dir = _project.apktool_dir
+    except Exception:
+        return ""
+    if not apk_dir:
+        return ""
+    try:
+        from apk_agent.tools.index_cache import smali_tree_fingerprint
+        return smali_tree_fingerprint(apk_dir)
+    except Exception:
+        return ""
+
+
+def _artifact_fingerprint(artifact: Any) -> str:
+    if isinstance(artifact, dict):
+        return str(artifact.get("fingerprint") or "")
+    meta = getattr(artifact, "graph", None)
+    if isinstance(meta, dict):
+        return str(meta.get("fingerprint") or "")
+    return str(getattr(artifact, "fingerprint", "") or "")
+
+
+def _fingerprint_current(stored: str) -> bool:
+    current = _current_smali_fingerprint()
+    return bool(stored) and stored == current
+
+
+def _attach_tree_fingerprint(artifact: Any) -> Any:
+    fingerprint = _current_smali_fingerprint()
+    if isinstance(artifact, dict):
+        artifact["fingerprint"] = fingerprint
+        return artifact
+    meta = getattr(artifact, "graph", None)
+    if isinstance(meta, dict):
+        meta["fingerprint"] = fingerprint
+        return artifact
+    try:
+        setattr(artifact, "fingerprint", fingerprint)
+    except Exception:
+        pass
+    return artifact
+
+
+def _persisted_artifact_paths() -> list[Path]:
+    outputs = _project_outputs_dir()
+    return [
+        outputs / "call_graph.pickle",
+        outputs / "code_index.json",
+        outputs / "smali_index.pickle",
+        outputs / "app_knowledge_pack.json",
+        outputs / "behavior_graph.json",
+        outputs / "source_of_truth_pack.json",
+    ]
+
+
+def _discard_artifact(path: Path) -> None:
+    if not path.exists():
+        return
+    for attempt in range(10):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32 or attempt == 9:
+                break
+            time.sleep(0.2)
+    if path.is_file():
+        try:
+            from apk_agent.tools.index_cache import atomic_write_bytes
+            atomic_write_bytes(path, b"")
+        except OSError:
+            pass
+
+
+def _discard_persisted_artifacts(keep: set[str] | None = None) -> None:
+    kept = keep or set()
+    try:
+        paths = _persisted_artifact_paths()
+    except Exception:
+        return
+    for path in paths:
+        if path.name in kept:
+            continue
+        _discard_artifact(path)
+
+
+def _clear_derived_caches(*, keep_smali_index: bool = False) -> None:
+    _tool_cache.clear()
+    slots = [name for name in _DERIVED_RUNTIME_SLOTS if not (keep_smali_index and name == "smali_index")]
+    clear_runtime_slots(*slots)
+    try:
+        from apk_agent.tools.advanced_search import clear_smart_search_cache
+        clear_smart_search_cache()
+    except Exception:
+        pass
+
+
+def _path_under_apktool(path: Path) -> bool:
+    try:
+        root = Path(_project.apktool_dir).resolve()
+        Path(path).resolve().relative_to(root)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_mutation_path(raw: Any) -> Path | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    try:
+        if not path.is_absolute():
+            path = Path(_project.apktool_dir) / path
+    except Exception:
+        return None
+    return path
+
+
+def _try_incremental_smali_update(path: Path) -> bool:
+    index = get_runtime_slot("smali_index")
+    if index is None or path.suffix != ".smali" or not path.is_file():
+        return False
+    try:
+        from apk_agent.tools.index_cache import clear_smali_tree_fingerprint_cache
+        from apk_agent.tools.smali_ir import parse_smali_file, replace_parsed_class, save_index
+        apk_dir = Path(_project.apktool_dir)
+        rel = path.resolve().relative_to(apk_dir.resolve())
+        if not rel.parts:
+            return False
+        clear_smali_tree_fingerprint_cache()
+        parsed = parse_smali_file(path, apk_dir / rel.parts[0])
+        if parsed is None:
+            return False
+        replace_parsed_class(index, parsed)
+        _attach_tree_fingerprint(index)
+        save_index(index, _project_outputs_dir() / "smali_index.pickle")
+        return True
+    except Exception:
+        return False
+
+
+def _invalidate_after_mutation(changed_files: list[Path] | None = None) -> None:
+    smali_files = [
+        Path(path)
+        for path in (changed_files or [])
+        if path is not None and Path(path).suffix == ".smali" and Path(path).is_file()
+    ]
+    if len(smali_files) == 1 and _try_incremental_smali_update(smali_files[0]):
+        _clear_derived_caches(keep_smali_index=True)
+        _discard_persisted_artifacts(keep={"smali_index.pickle"})
+        return
+    invalidate_graph_caches()
+
+
+def _mutation_succeeded(result: str) -> bool:
+    if not isinstance(result, str) or not result.strip():
+        return False
+    stripped = result.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            data = json.loads(result)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(data, dict) and "success" in data:
+            return bool(data.get("success"))
+        return False
+    return "[✅ SUCCESS]" in result or result.startswith("✅ SUCCESS")
+
+
+def _mutation_smali_files(tool_name: str, result: str) -> list[Path] | None:
+    if tool_name not in {
+        "apply_smali_patch",
+        "apply_text_patch",
+        "inject_smali_code",
+        "generate_constructor_override",
+        "write_file",
+        "restore_smali_backup",
+        "batch_patch_methods",
+    }:
+        return None
+    try:
+        data = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_paths: list[Any] = []
+    if tool_name == "batch_patch_methods":
+        files = []
+        for item in data.get("results") or []:
+            if isinstance(item, dict) and item.get("success") and item.get("file"):
+                files.append(item.get("file"))
+        if len(set(str(item) for item in files)) != 1:
+            return None
+        raw_paths = files[:1]
+    else:
+        for key in ("target_file", "file", "path", "restored_file"):
+            if data.get(key):
+                raw_paths = [data.get(key)]
+                break
+    resolved = []
+    for raw in raw_paths:
+        path = _resolve_mutation_path(raw)
+        if path is not None:
+            resolved.append(path)
+    if len(resolved) == 1 and resolved[0].suffix == ".smali":
+        return resolved
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1584,6 +1841,61 @@ def _timeout_payload(tool_name: str, timeout_seconds: float) -> str:
     })
 
 
+def _bound_cache_part(text: str) -> str:
+    if len(text) > _CACHE_PART_HASH_LEN:
+        return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
+    return text
+
+
+def _tool_cache_key(tool_name: str, args: tuple, kwargs: dict, cache_hint: str) -> str:
+    fingerprint = _current_smali_fingerprint()
+    if cache_hint:
+        material = _bound_cache_part(cache_hint)
+    else:
+        norm_args = _bound_cache_part(str(args).replace("\\", "/"))
+        norm_kwargs = _bound_cache_part(str(sorted(kwargs.items())).replace("\\", "/"))
+        material = f"{norm_args}:{norm_kwargs}"
+    return f"{tool_name}:{fingerprint}:{material}"
+
+
+def _lookup_tool_cache(cache_key: str) -> str | None:
+    if cache_key not in _tool_cache:
+        return None
+    value = _tool_cache.pop(cache_key)
+    _tool_cache[cache_key] = value
+    return value
+
+
+def _tool_cache_size() -> int:
+    return sum(len(key) + len(value) for key, value in _tool_cache.items())
+
+
+def _store_tool_cache(cache_key: str, result: str) -> None:
+    if cache_key in _tool_cache:
+        _tool_cache.pop(cache_key, None)
+    _tool_cache[cache_key] = result
+    while _tool_cache and (
+        len(_tool_cache) > _TOOL_CACHE_MAX_ENTRIES or _tool_cache_size() > _TOOL_CACHE_MAX_BYTES
+    ):
+        oldest = next(iter(_tool_cache))
+        _tool_cache.pop(oldest, None)
+
+
+def _cacheable_payload(result: str) -> bool:
+    if not isinstance(result, str) or not result:
+        return False
+    stripped = result.lstrip()
+    if not stripped.startswith("{"):
+        return True
+    try:
+        data = json.loads(result)
+    except json.JSONDecodeError:
+        return True
+    if isinstance(data, dict) and data.get("success") is False:
+        return False
+    return True
+
+
 def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> str:
     """Wrap any tool function with progress tracking, caching, error recovery, and timeout."""
     live_orphan = blocking_orphan(tool_name)
@@ -1601,17 +1913,13 @@ def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> 
 
     # Check cache for expensive idempotent tools
     cache_key = None
-    if tool_name in _CACHEABLE_TOOLS:
+    if tool_name in _CACHEABLE_TOOLS and tool_name not in _MUTATING_TOOLS:
         # Use explicit cache_hint when provided (closure-based tools);
         # fall back to stringified args/kwargs for direct-call tools.
-        if _cache_hint:
-            cache_key = f"{tool_name}:{_cache_hint}"
-        else:
-            norm_args = str(args).replace("\\", "/")
-            norm_kwargs = str(sorted(kwargs.items())).replace("\\", "/")
-            cache_key = f"{tool_name}:{norm_args}:{norm_kwargs}"
-        if cache_key in _tool_cache:
-            return _tool_cache[cache_key]
+        cache_key = _tool_cache_key(tool_name, args, kwargs, _cache_hint)
+        cached = _lookup_tool_cache(cache_key)
+        if cached is not None:
+            return cached
 
     task_id = f"tool_{tool_name}_{uuid.uuid4().hex[:4]}"
     set_current_task(task_id)
@@ -1668,9 +1976,10 @@ def _safe_call(func, tool_name: str, *args, _cache_hint: str = "", **kwargs) -> 
         # Preserve full oversized results on disk and give the LLM a compact reference.
         result = _materialize_tool_output(tool_name, result)
         progress_manager.complete_task(task_id, success=True)
-        # Store in cache
-        if cache_key is not None:
-            _tool_cache[cache_key] = result
+        if tool_name in _MUTATING_TOOLS and _mutation_succeeded(result):
+            _invalidate_after_mutation(_mutation_smali_files(tool_name, result))
+        if cache_key is not None and _cacheable_payload(result):
+            _store_tool_cache(cache_key, result)
         return result
     except FileNotFoundError as e:
         progress_manager.complete_task(task_id, success=False, error=str(e))
@@ -3465,6 +3774,8 @@ def write_file(file_path: str, content: str) -> str:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+        if _path_under_apktool(p):
+            _invalidate_after_mutation([p] if p.suffix == ".smali" else None)
         return json.dumps({
             "success": True,
             "path": str(p),
@@ -7472,6 +7783,10 @@ def apply_text_patch(patch_plan_json: str) -> str:
         "tool": "apply_text_patch",
     })
 
+    if result.success:
+        changed = _resolve_mutation_path(result.target_file)
+        _invalidate_after_mutation([changed] if changed is not None and changed.suffix == ".smali" else None)
+
     return json.dumps(out, ensure_ascii=False, indent=2)
 
 
@@ -7638,6 +7953,10 @@ def apply_smali_patch(patch_plan_json: str) -> str:
         "errors": result.errors,
         "tool": "apply_smali_patch",
     })
+
+    if result.success:
+        changed = _resolve_mutation_path(result.target_file)
+        _invalidate_after_mutation([changed] if changed is not None else None)
 
     return json.dumps(out, ensure_ascii=False, indent=2)
 
@@ -9400,7 +9719,7 @@ _human_mode = False  # Set by CLI/TG when /human is active (pause at subtask bou
 def _ensure_graph():
     """Load or build the code graph. Returns the graph."""
     cached_graph = get_runtime_slot("code_graph")
-    if cached_graph is not None:
+    if cached_graph is not None and _fingerprint_current(_artifact_fingerprint(cached_graph)):
         return cached_graph
 
     from apk_agent.tools.code_graph import load_graph, build_code_graph, save_graph
@@ -9409,7 +9728,7 @@ def _ensure_graph():
     graph_path = _project_outputs_dir() / "call_graph.pickle"
     report_progress(6, "Loading cached code graph")
     G = load_graph(graph_path)
-    if G is not None:
+    if G is not None and _fingerprint_current(_artifact_fingerprint(G)):
         set_runtime_slot("code_graph", G)
         report_progress(18, f"Code graph loaded: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
         return G
@@ -9420,6 +9739,7 @@ def _ensure_graph():
 
     report_progress(8, "Cached graph missing; building code graph")
     G = build_code_graph(smali_dirs, progress_callback=report_progress)
+    _attach_tree_fingerprint(G)
     save_graph(G, graph_path)
     set_runtime_slot("code_graph", G)
     report_progress(18, f"Code graph built: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
@@ -9429,7 +9749,7 @@ def _ensure_graph():
 def _ensure_index():
     """Load or build the code index. Returns the index dict."""
     cached_index = get_runtime_slot("code_index")
-    if cached_index is not None:
+    if cached_index is not None and _fingerprint_current(_artifact_fingerprint(cached_index)):
         return cached_index
 
     from apk_agent.tools.index_cache import load_index, build_code_index, save_index
@@ -9438,7 +9758,7 @@ def _ensure_index():
     index_path = _project_outputs_dir() / "code_index.json"
     report_progress(6, "Loading cached code index")
     idx = load_index(index_path)
-    if idx is not None:
+    if idx is not None and _fingerprint_current(_artifact_fingerprint(idx)):
         set_runtime_slot("code_index", idx)
         stats = idx.get("stats", {}) if isinstance(idx, dict) else {}
         report_progress(
@@ -9454,6 +9774,7 @@ def _ensure_index():
     report_progress(8, "Cached index missing; building code index")
     idx = build_code_index(smali_dirs, jadx_dir=_project_jadx_dir(),
                            progress_callback=report_progress)
+    _attach_tree_fingerprint(idx)
     save_index(idx, index_path)
     set_runtime_slot("code_index", idx)
     stats = idx.get("stats", {}) if isinstance(idx, dict) else {}
@@ -9467,7 +9788,7 @@ def _ensure_index():
 def _ensure_smali_index():
     """Load or build the SmaliIndex IR. Returns the SmaliIndex."""
     cached_smali_index = get_runtime_slot("smali_index")
-    if cached_smali_index is not None:
+    if cached_smali_index is not None and _fingerprint_current(_artifact_fingerprint(cached_smali_index)):
         return cached_smali_index
 
     from apk_agent.tools.smali_ir import load_index as load_smali_index, build_index as build_smali_idx, save_index as save_smali_index
@@ -9476,7 +9797,7 @@ def _ensure_smali_index():
     index_path = _project_outputs_dir() / "smali_index.pickle"
     report_progress(6, "Loading cached SmaliIndex")
     idx = load_smali_index(index_path)
-    if idx is not None:
+    if idx is not None and _fingerprint_current(_artifact_fingerprint(idx)):
         clear_runtime_slots(
             "app_knowledge_pack",
             "behavior_graph_pack",
@@ -9496,6 +9817,7 @@ def _ensure_smali_index():
 
     report_progress(8, "Cached SmaliIndex missing; building SmaliIndex")
     idx = build_smali_idx(smali_dirs, progress_callback=report_progress)
+    _attach_tree_fingerprint(idx)
     clear_runtime_slots(
         "semantic_architecture_cache",
         "hidden_state_model_cache",
@@ -9512,10 +9834,18 @@ def _app_knowledge_pack_path() -> Path:
     return _project_outputs_dir() / "app_knowledge_pack.json"
 
 
+def _pack_matches(pack: Any, focus_hint: str) -> bool:
+    return (
+        isinstance(pack, dict)
+        and _fingerprint_current(_artifact_fingerprint(pack))
+        and str(pack.get("focus_hint") or "") == str(focus_hint or "")
+    )
+
+
 def _ensure_app_knowledge_pack(*, auto_build: bool = True, focus_hint: str = ""):
     """Load or build the persisted application knowledge pack."""
     cached_pack = get_runtime_slot("app_knowledge_pack")
-    if cached_pack is not None:
+    if _pack_matches(cached_pack, focus_hint):
         return cached_pack
 
     from apk_agent.tools.app_knowledge import (
@@ -9526,7 +9856,7 @@ def _ensure_app_knowledge_pack(*, auto_build: bool = True, focus_hint: str = "")
 
     pack_path = _app_knowledge_pack_path()
     pack = load_app_knowledge_pack(pack_path)
-    if pack is not None:
+    if _pack_matches(pack, focus_hint):
         set_runtime_slot("app_knowledge_pack", pack)
         return pack
 
@@ -9543,6 +9873,7 @@ def _ensure_app_knowledge_pack(*, auto_build: bool = True, focus_hint: str = "")
         package_name=str(getattr(_project, "package_name", "") or ""),
         app_label=str(getattr(_project, "apk_name", "") or ""),
     )
+    _attach_tree_fingerprint(pack)
     save_app_knowledge_pack(pack, pack_path)
     set_runtime_slot("app_knowledge_pack", pack)
     return pack
@@ -9555,7 +9886,7 @@ def _behavior_graph_path() -> Path:
 def _ensure_behavior_graph_pack(*, auto_build: bool = True, focus_hint: str = ""):
     """Load or build the persisted unified behavior graph pack."""
     cached_pack = get_runtime_slot("behavior_graph_pack")
-    if cached_pack is not None:
+    if _pack_matches(cached_pack, focus_hint):
         return cached_pack
 
     from apk_agent.tools.behavior_engine import (
@@ -9566,7 +9897,7 @@ def _ensure_behavior_graph_pack(*, auto_build: bool = True, focus_hint: str = ""
 
     pack_path = _behavior_graph_path()
     pack = load_behavior_graph(pack_path)
-    if pack is not None:
+    if _pack_matches(pack, focus_hint):
         set_runtime_slot("behavior_graph_pack", pack)
         return pack
 
@@ -9585,6 +9916,7 @@ def _ensure_behavior_graph_pack(*, auto_build: bool = True, focus_hint: str = ""
         package_name=str(getattr(_project, "package_name", "") or ""),
         app_label=str(getattr(_project, "apk_name", "") or ""),
     )
+    _attach_tree_fingerprint(pack)
     save_behavior_graph(pack, pack_path)
     set_runtime_slot("behavior_graph_pack", pack)
     return pack
@@ -9594,15 +9926,27 @@ def _source_of_truth_pack_path() -> Path:
     return _project_outputs_dir() / "source_of_truth_pack.json"
 
 
+def _source_pack_matches(pack: Any, behavior_pack: Any, focus_hint: str) -> bool:
+    if not isinstance(pack, dict) or not isinstance(behavior_pack, dict):
+        return False
+    if not _fingerprint_current(_artifact_fingerprint(pack)):
+        return False
+    if str(pack.get("focus_hint") or "") != str(focus_hint or ""):
+        return False
+    current_behavior_built_at = float(behavior_pack.get("built_at", 0.0) or 0.0)
+    stored_behavior_built_at = float(pack.get("upstream", {}).get("behavior_built_at", -1.0) or -1.0)
+    return current_behavior_built_at == stored_behavior_built_at
+
+
 def _ensure_source_of_truth_pack(*, auto_build: bool = True, focus_hint: str = ""):
     """Load or build the persisted source-of-truth inference pack."""
-    cached_pack = get_runtime_slot("source_of_truth_pack")
-    if cached_pack is not None:
-        return cached_pack
-
     behavior_pack = _ensure_behavior_graph_pack(auto_build=auto_build, focus_hint=focus_hint)
     if behavior_pack is None:
         return None
+
+    cached_pack = get_runtime_slot("source_of_truth_pack")
+    if _source_pack_matches(cached_pack, behavior_pack, focus_hint):
+        return cached_pack
 
     from apk_agent.tools.source_of_truth import (
         build_source_of_truth_pack as _build_source_of_truth_pack,
@@ -9612,17 +9956,15 @@ def _ensure_source_of_truth_pack(*, auto_build: bool = True, focus_hint: str = "
 
     pack_path = _source_of_truth_pack_path()
     pack = load_source_of_truth_pack(pack_path)
-    if pack is not None:
-        current_behavior_built_at = float(behavior_pack.get("built_at", 0.0) or 0.0)
-        stored_behavior_built_at = float(pack.get("upstream", {}).get("behavior_built_at", -1.0) or -1.0)
-        if current_behavior_built_at == stored_behavior_built_at:
-            set_runtime_slot("source_of_truth_pack", pack)
-            return pack
+    if _source_pack_matches(pack, behavior_pack, focus_hint):
+        set_runtime_slot("source_of_truth_pack", pack)
+        return pack
 
     if not auto_build:
         return None
 
     pack = _build_source_of_truth_pack(behavior_pack, focus_hint=focus_hint)
+    _attach_tree_fingerprint(pack)
     save_source_of_truth_pack(pack, pack_path)
     set_runtime_slot("source_of_truth_pack", pack)
     return pack
@@ -9663,6 +10005,7 @@ def build_graph_and_index() -> str:
 
         def _build_graph():
             G = build_code_graph(smali_dirs, progress_callback=report_progress)
+            _attach_tree_fingerprint(G)
             graph_path = outputs_dir / "call_graph.pickle"
             g_stats = save_graph(G, graph_path)
             return G, g_stats
@@ -9673,6 +10016,7 @@ def build_graph_and_index() -> str:
                 jadx_dir=jadx_dir,
                 progress_callback=report_progress,
             )
+            _attach_tree_fingerprint(idx)
             index_path = outputs_dir / "code_index.json"
             i_stats = save_index(idx, index_path)
             return idx, i_stats
@@ -12187,6 +12531,7 @@ def build_smali_index() -> str:
     def _run():
         from apk_agent.progress import report_progress
         idx = build_smali_idx(smali_dirs, progress_callback=report_progress)
+        _attach_tree_fingerprint(idx)
         clear_runtime_slots(
             "app_knowledge_pack",
             "behavior_graph_pack",
@@ -12906,6 +13251,7 @@ def build_app_knowledge_pack(
             max_state_fields=max_state_fields,
             max_guard_clusters=max_guard_clusters,
         )
+        _attach_tree_fingerprint(pack)
         pack_path = _app_knowledge_pack_path()
         save_result = save_app_knowledge_pack(pack, pack_path)
         set_runtime_slot("app_knowledge_pack", pack)
@@ -13018,6 +13364,7 @@ def build_behavior_graph(
             max_transitions=max_transitions,
             progress_callback=report_progress,
         )
+        _attach_tree_fingerprint(pack)
         pack_path = _behavior_graph_path()
         save_result = save_behavior_graph(pack, pack_path)
         clear_runtime_slots("source_of_truth_pack")
@@ -13122,6 +13469,7 @@ def build_source_of_truth_pack(
             max_relationships=max_relationships,
             max_claims=max_claims,
         )
+        _attach_tree_fingerprint(pack)
         pack_path = _source_of_truth_pack_path()
         save_result = save_source_of_truth_pack(pack, pack_path)
         set_runtime_slot("source_of_truth_pack", pack)

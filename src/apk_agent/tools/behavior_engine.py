@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from apk_agent.progress import check_cancelled
+from apk_agent.tools.index_cache import atomic_write_text
 from apk_agent.tools.patch_strategy import (
     annotate_runtime_hook_recommendations,
     summarize_runtime_hook_recommendations,
@@ -237,11 +238,7 @@ def build_behavior_graph(
 def save_behavior_graph(pack: dict[str, Any], output_path: str | Path) -> dict[str, Any]:
     """Persist a behavior graph pack as JSON using an atomic replace."""
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_suffix(output.suffix + ".tmp")
-    payload = json.dumps(pack, ensure_ascii=False, indent=2)
-    temp.write_text(payload, encoding="utf-8")
-    temp.replace(output)
+    atomic_write_text(output, json.dumps(pack, ensure_ascii=False, indent=2))
     return {
         "success": True,
         "path": str(output),
