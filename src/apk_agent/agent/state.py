@@ -61,6 +61,7 @@ class AgentState(TypedDict):
     # ---- task decomposition ----
     task_plan: list[dict[str, Any]]  # [{id, desc, status: pending|in_progress|done}, ...]
     execution_plan: dict[str, Any]  # adaptive hierarchical task tree with active path and task metadata
+    execution_plan_summary: dict[str, Any]  # compact plan snapshot for prompts and the status UI
     plan_journal: list[dict[str, Any]]  # durable planning/replanning event journal
     active_task_id: int  # currently focused executable task id
     active_task_path: list[str]  # hierarchical task path for the active task
