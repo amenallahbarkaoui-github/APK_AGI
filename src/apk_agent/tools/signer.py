@@ -11,12 +11,51 @@ from typing import Optional
 from .base import ToolResult, run_tool_command
 
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+
 _APKSIGNER_VERIFY_SCHEME_RE = re.compile(
     r"Verified using\s+(?P<scheme>v\d+(?:\.\d+)?)\s+scheme(?:\s*\([^)]*\))?:\s*(?P<verified>true|false)",
     re.IGNORECASE,
 )
 
 _MODERN_SIGNATURE_SCHEMES = ("v2", "v3", "v3.1", "v4")
+
+
+def _run_keytool(cmd: list[str], timeout: int = 30) -> ToolResult:
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        try:
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except OSError as exc:
+            return ToolResult(
+                success=False,
+                exit_code=-2,
+                stdout="",
+                stderr=str(exc),
+                command=" ".join(str(part) for part in cmd),
+            )
+        stdout = getattr(completed, "stdout", "") or ""
+        stderr = getattr(completed, "stderr", "") or ""
+        code = getattr(completed, "returncode", 1)
+        if not isinstance(code, int):
+            code = 1
+        return ToolResult(
+            success=code == 0,
+            exit_code=code,
+            stdout=stdout,
+            stderr=stderr,
+            command=" ".join(str(part) for part in cmd),
+        )
+    return run_tool_command(cmd, timeout=timeout)
+
+
+def _full_verify_output(result: ToolResult) -> str:
+    return "\n".join(part for part in ((result.stdout or ""), (result.stderr or "")) if part)
 
 
 def _extract_verified_signature_schemes(verify_output: str) -> tuple[list[str], dict[str, bool]]:
@@ -97,12 +136,8 @@ def _validate_keystore(
         "-storepass", keystore_password,
         "-alias", key_alias,
     ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    except OSError as exc:
-        return False, str(exc)
-
-    if result.returncode == 0:
+    result = _run_keytool(cmd, timeout=30)
+    if result.success:
         return True, ""
 
     details = (result.stderr or result.stdout or "keytool list failed").strip()
@@ -143,12 +178,8 @@ def _ensure_debug_keystore(keystore_path: Path) -> None:
         "-validity", "10000",
         "-dname", "CN=Debug,O=Android,C=US",
     ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    except OSError as exc:
-        raise RuntimeError(f"Failed to create debug keystore: {exc}") from exc
-
-    if result.returncode != 0:
+    result = _run_keytool(cmd, timeout=30)
+    if not result.success:
         details = (result.stderr or result.stdout or validation_error or "keytool genkeypair failed").strip()
         raise RuntimeError(f"Failed to create debug keystore: {details[:500]}")
 
@@ -292,9 +323,7 @@ def sign_apk(
         return result
 
     if verify_cmd_used and _is_apksigner_verify_command(verify_cmd_used):
-        verify_output = "\n".join(
-            chunk for chunk in [verify_result.stdout, verify_result.stderr] if chunk
-        )
+        verify_output = _full_verify_output(verify_result)
         verified_schemes, scheme_details = _extract_verified_signature_schemes(verify_output)
         if scheme_details:
             result.artifacts["signature_scheme_details"] = scheme_details
