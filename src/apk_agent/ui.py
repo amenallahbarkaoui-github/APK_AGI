@@ -33,6 +33,16 @@ APK_THEME = Theme({
 
 console = Console(theme=APK_THEME)
 
+_MARKDOWN_RENDER_LIMIT = 20_000
+_LIVE_REFRESH_HZ = 2
+
+
+def _cap_markdown(content: str) -> str:
+    text = content or ""
+    if len(text) <= _MARKDOWN_RENDER_LIMIT:
+        return text
+    return text[:_MARKDOWN_RENDER_LIMIT] + "\n\n… (truncated)"
+
 
 def _make_info_panel(title: str, lines: list[str], *, border_style: str = "cyan") -> Panel:
     body = "\n".join(str(line) for line in lines if str(line).strip()) or "[dim]No data[/]"
@@ -93,6 +103,7 @@ def print_welcome(project_id: str | None = None, apk_name: str | None = None) ->
 
 def print_ai_message(content: str) -> None:
     """Render an AI response as a styled panel with Markdown."""
+    content = _cap_markdown(content)
     try:
         md = Markdown(content)
         console.print(Panel(md, title="[bold bright_cyan]🤖 AI Agent[/]", border_style="bright_cyan", padding=(0, 1)))
@@ -102,6 +113,7 @@ def print_ai_message(content: str) -> None:
 
 def print_thinking(content: str) -> None:
     """Render model reasoning/thinking in a blue panel."""
+    content = _cap_markdown(content)
     try:
         md = Markdown(content)
         console.print(Panel(md, title="[bold bright_blue]💭 Thinking[/]", border_style="bright_blue", padding=(0, 1)))
@@ -189,6 +201,12 @@ class TokenTracker:
         self._completed_tool_names: list[str] = []
         self._agent_phase: str = ""
         self._agent_phase_start: float = 0.0
+        self.last_input_tokens: int = 0
+        self._stream_active: bool = False
+        self._stream_tokens: int = 0
+        self._stream_preview: str = ""
+        self._stream_started: float = 0.0
+        self._orphans: list[str] = []
 
     def start_turn(self) -> None:
         with self._lock:
@@ -208,8 +226,16 @@ class TokenTracker:
             self._tools_completed_this_turn = 0
             self._last_tool_completed = ""
             self._completed_tool_names = []
-            self._agent_phase = ""
-            self._agent_phase_start = 0.0
+            self._clear_phase_locked()
+            self._orphans = []
+
+    def _clear_phase_locked(self) -> None:
+        self._agent_phase = ""
+        self._agent_phase_start = 0.0
+        self._stream_active = False
+        self._stream_tokens = 0
+        self._stream_preview = ""
+        self._stream_started = 0.0
 
     def _recompute_active_tool_start_locked(self) -> None:
         if not self._active_tool_names:
@@ -236,6 +262,8 @@ class TokenTracker:
             self.turn_completion_tokens += completion_tokens
             self.turn_cached_tokens += cached_tokens
             self.turn_calls += 1
+            if prompt_tokens:
+                self.last_input_tokens = int(prompt_tokens)
 
     def set_active_tool(self, name: str) -> None:
         with self._lock:
@@ -253,8 +281,7 @@ class TokenTracker:
                 self._running_tools = len(self._active_tool_names) or 1
             self._tool_progress_pct = 0.0
             self._tool_progress_detail = ""
-            self._agent_phase = ""
-            self._agent_phase_start = 0.0
+            self._clear_phase_locked()
 
     def sync_running_tools(self, names: list[Any]) -> None:
         with self._lock:
@@ -301,8 +328,7 @@ class TokenTracker:
                 self._tool_progress_detail = ""
             self._active_tool = label
             self._recompute_active_tool_start_locked()
-            self._agent_phase = ""
-            self._agent_phase_start = 0.0
+            self._clear_phase_locked()
 
     def update_tool_progress(self, pct: float, detail: str = "", tool_name: str = "") -> None:
         with self._lock:
@@ -346,21 +372,78 @@ class TokenTracker:
             self._tool_progress_pct = 0.0
             self._tool_progress_detail = ""
 
-    def set_agent_phase(self, label: str) -> None:
+    def set_agent_phase(self, label: str, restart: bool = False) -> None:
         normalized = str(label or "").strip()
         with self._lock:
             if not normalized:
-                self._agent_phase = ""
-                self._agent_phase_start = 0.0
+                self._clear_phase_locked()
                 return
-            if self._agent_phase != normalized:
+            if restart or self._agent_phase != normalized:
                 self._agent_phase_start = time.time()
+                self._stream_active = False
+                self._stream_tokens = 0
+                self._stream_preview = ""
+                self._stream_started = 0.0
             self._agent_phase = normalized
+
+    def set_stream_progress(self, tokens: int, preview: str) -> None:
+        with self._lock:
+            try:
+                count = int(tokens or 0)
+            except (TypeError, ValueError):
+                count = 0
+            self._stream_tokens = max(0, count)
+            self._stream_preview = str(preview or "")
+            if self._stream_started <= 0:
+                self._stream_started = time.time()
+            self._stream_active = True
+
+    def set_orphans(self, names: list[str]) -> None:
+        cleaned: list[str] = []
+        for name in names or []:
+            text = str(name or "").strip()
+            if text:
+                cleaned.append(text)
+        with self._lock:
+            self._orphans = cleaned
+
+    def last_provider_input_tokens(self) -> int:
+        with self._lock:
+            return int(self.last_input_tokens or 0)
+
+    def copy_render_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_tool_names": list(self._active_tool_names),
+                "active_tool_start": self._active_tool_start,
+                "tool_progress_pct": self._tool_progress_pct,
+                "tool_progress_detail": self._tool_progress_detail,
+                "tool_progress_by_name": {
+                    key: dict(value) for key, value in self._tool_progress_by_name.items()
+                },
+                "completed_tool_names": list(self._completed_tool_names),
+                "tools_completed_this_turn": self._tools_completed_this_turn,
+                "turn_start": self.turn_start,
+                "turn_calls": self.turn_calls,
+                "turn_prompt_tokens": self.turn_prompt_tokens,
+                "turn_completion_tokens": self.turn_completion_tokens,
+                "turn_cached_tokens": self.turn_cached_tokens,
+                "total_prompt_tokens": self.total_prompt_tokens,
+                "total_completion_tokens": self.total_completion_tokens,
+                "total_calls": self.total_calls,
+                "agent_phase": self._agent_phase,
+                "agent_phase_start": self._agent_phase_start,
+                "stream_active": self._stream_active,
+                "stream_tokens": self._stream_tokens,
+                "stream_preview": self._stream_preview,
+                "stream_started": self._stream_started,
+                "orphans": list(self._orphans),
+                "last_input_tokens": int(self.last_input_tokens or 0),
+            }
 
     def clear_agent_phase(self) -> None:
         with self._lock:
-            self._agent_phase = ""
-            self._agent_phase_start = 0.0
+            self._clear_phase_locked()
 
     @property
     def active_tool(self) -> str:
@@ -393,6 +476,55 @@ class TokenTracker:
 token_tracker = TokenTracker()
 
 
+def _context_color(pct: float) -> str:
+    if pct < 60:
+        return "green"
+    if pct < 85:
+        return "yellow"
+    return "red"
+
+
+def _context_meter(compactor, provider_input: int | None = None) -> tuple[float, str] | None:
+    """Return prompt usage as a percent of the context window."""
+    if compactor is None:
+        return None
+    window = int(getattr(compactor, "context_window", 0) or 0)
+    if window <= 0:
+        return None
+    if provider_input is None:
+        provider_input = token_tracker.last_provider_input_tokens()
+    provider = int(provider_input or 0)
+    if provider > 0:
+        prompt = provider
+    else:
+        message_tokens = int(getattr(compactor, "last_token_count", 0) or 0)
+        schema_tokens = int(getattr(compactor, "tool_schema_tokens", 0) or 0)
+        prompt = message_tokens + schema_tokens
+    if prompt <= 0:
+        return None
+    pct = (prompt / window) * 100
+    return pct, _context_color(pct)
+
+
+def context_usage_percent(compactor, *, provider_input: int | None = None) -> float | None:
+    meter = _context_meter(compactor, provider_input)
+    if meter is None:
+        return None
+    return meter[0]
+
+
+def _context_bar(pct: float, color: str, width: int) -> str:
+    filled = min(width, max(0, int(pct / 100 * width)))
+    return f"[{color}]{'━' * filled}[/{color}][dim]{'━' * (width - filled)}[/dim]"
+
+
+def _stream_preview_tail(preview: str) -> str:
+    text = " ".join(str(preview or "").split())
+    if len(text) <= 60:
+        return text
+    return text[-60:]
+
+
 class LiveStatusBar:
     """A real-time status bar rendered at the bottom of the terminal.
 
@@ -404,7 +536,7 @@ class LiveStatusBar:
     - Context window usage %
 
     The bar appears automatically when a tool starts and stays visible
-    throughout the agent turn, refreshing every 0.3s.
+    throughout the agent turn, refreshing twice a second.
     """
 
     def __init__(self):
@@ -423,7 +555,7 @@ class LiveStatusBar:
             self._live = Live(
                 self,
                 console=console,
-                refresh_per_second=4,
+                refresh_per_second=_LIVE_REFRESH_HZ,
                 transient=True,  # bar disappears when stopped — clean output
             )
             self._live.start()
@@ -456,40 +588,42 @@ class LiveStatusBar:
 
     def _render(self) -> Text:
         """Build the status bar content as a Rich Text object."""
-        tt = token_tracker
+        snap = token_tracker.copy_render_state()
+        now = time.time()
         self._frame_idx = (self._frame_idx + 1) % len(self._spinner_frames)
         spinner = self._spinner_frames[self._frame_idx]
 
         parts: list[str] = []
         extra_lines: list[str] = []
+        active_names = snap["active_tool_names"]
 
         # ── Active tool with spinner + progress ──
-        if tt._active_tool_names:
-            elapsed = tt.active_tool_elapsed
-            if len(tt._active_tool_names) == 1:
-                tool_label = tt._active_tool_names[0]
+        if active_names:
+            elapsed = now - snap["active_tool_start"] if snap["active_tool_start"] else 0
+            if len(active_names) == 1:
+                tool_label = active_names[0]
             else:
-                names = tt._active_tool_names[:4]
-                suffix = "" if len(tt._active_tool_names) <= 4 else f", +{len(tt._active_tool_names) - 4} more"
-                tool_label = f"{len(tt._active_tool_names)} tools: {', '.join(names)}{suffix}"
+                names = active_names[:4]
+                suffix = "" if len(active_names) <= 4 else f", +{len(active_names) - 4} more"
+                tool_label = f"{len(active_names)} tools: {', '.join(names)}{suffix}"
             tool_str = f"{spinner} [bold cyan]{tool_label}[/bold cyan]"
-            if tt._tool_progress_pct > 0 and len(tt._active_tool_names) <= 1:
-                pct = tt._tool_progress_pct
+            if snap["tool_progress_pct"] > 0 and len(active_names) <= 1:
+                pct = snap["tool_progress_pct"]
                 bar_width = 15
                 filled = int(pct / 100 * bar_width)
                 bar = "━" * filled + "[dim]━[/dim]" * (bar_width - filled)
                 tool_str += f" [{bar}] {pct:.0f}%"
             tool_str += f" {elapsed:.1f}s"
-            if tt._tool_progress_detail and len(tt._active_tool_names) <= 1:
-                detail = tt._tool_progress_detail
+            if snap["tool_progress_detail"] and len(active_names) <= 1:
+                detail = snap["tool_progress_detail"]
                 if len(detail) > 40:
                     detail = detail[:37] + "..."
                 tool_str += f" [dim]│ {detail}[/dim]"
             parts.append(tool_str)
 
-            if len(tt._active_tool_names) > 1:
-                for name in tt._active_tool_names[:3]:
-                    state = tt._tool_progress_by_name.get(name, {})
+            if len(active_names) > 1:
+                for name in active_names[:3]:
+                    state = snap["tool_progress_by_name"].get(name, {})
                     pct = float(state.get("pct", 0.0) or 0.0)
                     detail = str(state.get("detail", "") or "")
                     detail_line = f"[dim]  ↳[/dim] [cyan]{name}[/cyan]"
@@ -504,66 +638,80 @@ class LiveStatusBar:
                         detail_line += f" [dim]│ {detail}[/dim]"
                     extra_lines.append(detail_line)
 
-                if len(tt._active_tool_names) > 3:
+                if len(active_names) > 3:
                     extra_lines.append(
-                        f"[dim]  ↳ +{len(tt._active_tool_names) - 3} more active tools[/dim]"
+                        f"[dim]  ↳ +{len(active_names) - 3} more active tools[/dim]"
                     )
-        elif tt._agent_phase:
+        elif snap["stream_active"]:
+            origin = snap["stream_started"] or snap["agent_phase_start"]
+            elapsed = int(max(0, now - origin)) if origin else 0
+            tail = _stream_preview_tail(snap["stream_preview"])
+            body = f"model generating {snap['stream_tokens']} tok {elapsed}s"
+            if tail:
+                body = f"{body}  {_escape_markup(tail)}"
+            parts.append(f"{spinner} [bold blue]{body}[/bold blue]")
+        elif snap["agent_phase"]:
+            origin = snap["agent_phase_start"]
+            elapsed = now - origin if origin else 0
             parts.append(
-                f"{spinner} [bold blue]{tt._agent_phase}[/bold blue] {tt.agent_phase_elapsed:.1f}s"
+                f"{spinner} [bold blue]{_escape_markup(snap['agent_phase'])}[/bold blue] {elapsed:.1f}s"
             )
 
-        if tt._completed_tool_names:
-            done_names = tt._completed_tool_names[-4:]
-            suffix = "" if tt._tools_completed_this_turn <= 4 else f", +{tt._tools_completed_this_turn - 4} more"
+        if snap["completed_tool_names"]:
+            done_names = snap["completed_tool_names"][-4:]
+            done_count = snap["tools_completed_this_turn"]
+            suffix = "" if done_count <= 4 else f", +{done_count - 4} more"
             parts.append(f"[green]✓[/green] done: {', '.join(done_names)}{suffix}")
-        elif tt._tools_completed_this_turn > 0:
-            parts.append(f"[green]✓[/green] {tt._tools_completed_this_turn} tools done")
+        elif snap["tools_completed_this_turn"] > 0:
+            parts.append(f"[green]✓[/green] {snap['tools_completed_this_turn']} tools done")
 
         # ── Turn timing ──
-        if tt.turn_start:
-            turn_t = tt.turn_elapsed
+        if snap["turn_start"]:
+            turn_t = now - snap["turn_start"]
             parts.append(f"[dim]⏱ turn[/dim] {turn_t:.0f}s")
 
         # ── LLM calls this turn ──
-        if tt.turn_calls:
-            parts.append(f"[dim]📡[/dim] {tt.turn_calls}")
+        if snap["turn_calls"]:
+            parts.append(f"[dim]📡[/dim] {snap['turn_calls']}")
 
         # ── Token usage ──
-        if tt.total_tokens:
-            in_k = tt.turn_prompt_tokens / 1000
-            out_k = tt.turn_completion_tokens / 1000
+        total_tokens = snap["total_prompt_tokens"] + snap["total_completion_tokens"]
+        if total_tokens:
+            in_k = snap["turn_prompt_tokens"] / 1000
+            out_k = snap["turn_completion_tokens"] / 1000
             token_str = f"[dim]🪙[/dim] ↑{in_k:.1f}k ↓{out_k:.1f}k"
-            if tt.total_calls > 1:
-                total_k = tt.total_tokens / 1000
+            if snap["total_calls"] > 1:
+                total_k = total_tokens / 1000
                 token_str += f" [dim]Σ{total_k:.0f}k[/dim]"
-            if tt.turn_cached_tokens > 0:
-                cache_pct = (tt.turn_cached_tokens / max(tt.turn_prompt_tokens, 1)) * 100
+            if snap["turn_cached_tokens"] > 0:
+                cache_pct = (snap["turn_cached_tokens"] / max(snap["turn_prompt_tokens"], 1)) * 100
                 token_str += f" [green]⚡{cache_pct:.0f}%cache[/green]"
             parts.append(token_str)
 
         # ── Context window % ──
         try:
             from apk_agent.agent.graph import _compactor
-            if _compactor and _compactor.last_token_count > 0:
-                ctx_pct = (_compactor.last_token_count / _compactor.token_threshold) * 100
-                if ctx_pct < 60:
-                    color = "green"
-                elif ctx_pct < 85:
-                    color = "yellow"
-                else:
-                    color = "red"
+            meter = _context_meter(_compactor, snap["last_input_tokens"])
+            if meter:
+                ctx_pct, color = meter
                 parts.append(f"[{color}]ctx {ctx_pct:.0f}%[/{color}]")
         except Exception:
             pass
 
-        if not parts:
+        for name in snap["orphans"]:
+            extra_lines.append(
+                f"[dim yellow]background: {_escape_markup(name)} still finishing[/dim yellow]"
+            )
+
+        if not parts and not extra_lines:
             return Text("")
 
         separator = " │ "
         line = separator.join(parts)
         if extra_lines:
-            line = "\n".join([line, *extra_lines])
+            chunks = [line] if line else []
+            chunks.extend(extra_lines)
+            line = "\n".join(chunks)
         return Text.from_markup(f"[dim]───[/dim] {line} [dim]───[/dim]")
 
     @property
@@ -578,8 +726,8 @@ live_bar = LiveStatusBar()
 def _live_progress_listener(event: str, task) -> None:
     """Listener on ProgressManager — feeds tool progress into the live bar.
 
-    Replaces old print-based listener. Now updates the token_tracker's
-    tool progress and triggers a bar refresh.
+    State is picked up by the status bar's refresh thread. This listener does
+    not call Live.refresh().
     """
     from apk_agent.progress import progress_manager
 
@@ -587,19 +735,16 @@ def _live_progress_listener(event: str, task) -> None:
 
     if event == "start":
         token_tracker.sync_running_tools(active_tasks or [task.name])
-        live_bar.update()
     elif event == "update":
         token_tracker.sync_running_tools(active_tasks or [task])
         pct = task.progress_pct
         detail = task.metadata.get("detail", "")
         token_tracker.update_tool_progress(pct, detail, task.name)
-        live_bar.update()
     elif event == "complete":
         token_tracker.clear_active_tool(task.name)
         token_tracker.sync_running_tools(active_tasks)
         if not active_tasks:
             token_tracker.set_agent_phase("finalizing tool batch")
-        live_bar.update()
 
 
 def enable_live_progress() -> None:
@@ -1151,12 +1296,10 @@ def print_status_bar() -> None:
     # Context window
     try:
         from apk_agent.agent.graph import _compactor
-        if _compactor and _compactor.last_token_count > 0:
-            ctx_pct = (_compactor.last_token_count / _compactor.token_threshold) * 100
-            bar_w = 30
-            filled = int(ctx_pct / 100 * bar_w)
-            color = "green" if ctx_pct < 60 else ("yellow" if ctx_pct < 85 else "red")
-            bar_str = f"[{color}]{'━' * filled}[/{color}][dim]{'━' * (bar_w - filled)}[/dim]"
+        meter = _context_meter(_compactor)
+        if meter:
+            ctx_pct, color = meter
+            bar_str = _context_bar(ctx_pct, color, 30)
             console.print(
                 f"  Context window: [{bar_str}] [{color}]{ctx_pct:.0f}%[/{color}]"
             )
@@ -1188,9 +1331,9 @@ def print_turn_summary() -> None:
     # Context usage
     try:
         from apk_agent.agent.graph import _compactor
-        if _compactor and _compactor.last_token_count > 0:
-            ctx_pct = (_compactor.last_token_count / _compactor.token_threshold) * 100
-            color = "green" if ctx_pct < 60 else ("yellow" if ctx_pct < 85 else "red")
+        meter = _context_meter(_compactor)
+        if meter:
+            ctx_pct, color = meter
             parts.append(f"[{color}]ctx {ctx_pct:.0f}%[/{color}]")
     except Exception:
         pass
@@ -1321,14 +1464,14 @@ def print_dashboard(state: dict | None = None) -> None:
         ctx_lines.append(f"  Tokens: {tt.total_tokens:,}  ({tt.total_calls} calls)")
     try:
         from apk_agent.agent.graph import _compactor
-        if _compactor and _compactor.last_token_count > 0:
-            ctx_pct = (_compactor.last_token_count / _compactor.token_threshold) * 100
-            bar_w = 20
-            filled = int(ctx_pct / 100 * bar_w)
-            color = "green" if ctx_pct < 60 else ("yellow" if ctx_pct < 85 else "red")
-            bar = f"[{color}]{'━' * filled}[/{color}][dim]{'━' * (bar_w - filled)}[/dim]"
-            ctx_lines.append(f"  Context: [{bar}] [{color}]{ctx_pct:.0f}%[/{color}]")
-            ctx_lines.append(f"  Compactions: {_compactor.compact_count}")
+        if _compactor:
+            meter = _context_meter(_compactor)
+            if meter:
+                ctx_pct, color = meter
+                bar = _context_bar(ctx_pct, color, 20)
+                ctx_lines.append(f"  Context: [{bar}] [{color}]{ctx_pct:.0f}%[/{color}]")
+            if meter or _compactor.compact_count:
+                ctx_lines.append(f"  Compactions: {_compactor.compact_count}")
     except Exception:
         pass
     if tt.total_cached_tokens > 0:
