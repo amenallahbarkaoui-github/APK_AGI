@@ -21,25 +21,27 @@ Edge types:
 from __future__ import annotations
 
 import json
+import logging
+import multiprocessing
 import os
 import pickle
 import re
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
-from threading import Lock
 
 from apk_agent.parallelism import recommended_file_scan_workers
+from apk_agent.progress import ToolCancelled, check_cancelled
+
+_log = logging.getLogger(__name__)
+_POOL_CHUNK = 200
+_POOL_STALL_SEC = 180
 
 try:
     import networkx as nx
 except ImportError:
     nx = None  # Will check at runtime
-
-# Thread pool for parallel smali parsing
-_GRAPH_POOL = ThreadPoolExecutor(max_workers=recommended_file_scan_workers())
-
 
 # ---------------------------------------------------------------------------
 # Regex patterns for smali parsing
@@ -67,9 +69,135 @@ def _ensure_networkx():
 # Build graph from smali directories
 # ---------------------------------------------------------------------------
 
+def _parse_graph_chunk(tasks: list[tuple[str, str]]) -> list:
+    parsed = []
+    for fpath, base in tasks:
+        check_cancelled()
+        try:
+            parsed.append(_parse_smali_to_data(Path(fpath), Path(base)))
+        except ToolCancelled:
+            raise
+        except Exception:
+            parsed.append(None)
+    return parsed
+
+
+def _chunk_tasks(tasks: list[tuple[str, str]], size: int) -> list[list[tuple[str, str]]]:
+    step = max(1, size)
+    return [tasks[index:index + step] for index in range(0, len(tasks), step)]
+
+
+def _pool_workers() -> int:
+    return max(1, min(recommended_file_scan_workers(), os.cpu_count() or 1))
+
+
+def _shutdown_executor(executor, *, kill_processes: bool = False) -> None:
+    if kill_processes:
+        processes = getattr(executor, "_processes", None) or {}
+        for proc in list(processes.values()):
+            try:
+                if proc is not None and proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception:
+        pass
+
+
+def _parse_graph_pool(file_tasks: list[tuple[str, str]], progress_callback, *, kind: str):
+    _ensure_networkx()
+    graph = nx.DiGraph()
+    total_files = len(file_tasks)
+    chunks = _chunk_tasks(file_tasks, _POOL_CHUNK)
+    workers = _pool_workers()
+    max_in_flight = max(1, workers * 4)
+    kill_processes = kind == "process"
+    if kind == "process":
+        executor = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+    else:
+        executor = ThreadPoolExecutor(max_workers=workers)
+
+    pending: dict = {}
+    chunk_iter = iter(chunks)
+    done = 0
+    failed = 0
+    skipped = 0
+
+    def _submit_more() -> None:
+        while len(pending) < max_in_flight:
+            try:
+                chunk = next(chunk_iter)
+            except StopIteration:
+                return
+            pending[executor.submit(_parse_graph_chunk, chunk)] = chunk
+
+    try:
+        _submit_more()
+        while pending:
+            check_cancelled()
+            finished, _not_done = wait(set(pending), timeout=_POOL_STALL_SEC, return_when=FIRST_COMPLETED)
+            if not finished:
+                skipped = sum(len(chunk) for chunk in pending.values()) + sum(len(chunk) for chunk in chunk_iter)
+                _shutdown_executor(executor, kill_processes=kill_processes)
+                pending.clear()
+                break
+            for future in finished:
+                chunk = pending.pop(future)
+                try:
+                    payload = future.result()
+                except ToolCancelled:
+                    raise
+                except Exception:
+                    if kind == "process":
+                        raise
+                    failed += len(chunk)
+                    continue
+                if not isinstance(payload, list):
+                    raise TypeError("graph parse result is not a picklable list")
+                for item in payload:
+                    done += 1
+                    if item:
+                        nodes, edges, class_attrs = item
+                        for node_id, attrs in nodes:
+                            graph.add_node(node_id, **attrs)
+                        for src, dst, attrs in edges:
+                            graph.add_edge(src, dst, **attrs)
+                        for node_id, key, val in class_attrs:
+                            if node_id in graph.nodes:
+                                graph.nodes[node_id][key] = val
+                if progress_callback and done % 50 == 0:
+                    progress_callback(done / max(total_files, 1) * 100, f"Building graph: {done}/{total_files} files")
+            _submit_more()
+    except ToolCancelled:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    except Exception:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    else:
+        _shutdown_executor(executor, kill_processes=bool(pending))
+
+    graph.graph["total_files"] = total_files
+    graph.graph["failed_files"] = failed
+    graph.graph["skipped_files"] = skipped
+    graph.graph["total_classes"] = sum(1 for _, data in graph.nodes(data=True) if data.get("type") == "class")
+    graph.graph["total_methods"] = sum(1 for _, data in graph.nodes(data=True) if data.get("type") == "method")
+    graph.graph["total_edges"] = graph.number_of_edges()
+    graph.graph["built_at"] = time.time()
+    if progress_callback:
+        progress_callback(100, f"Graph built: {graph.graph['total_classes']} classes")
+    return graph
+
+
 def build_code_graph(
     smali_dirs: list[Path],
     progress_callback=None,
+    *,
+    pool: str = "process",
 ) -> "nx.DiGraph":
     """Parse all smali files and build a full code graph.
 
@@ -85,74 +213,28 @@ def build_code_graph(
         NetworkX DiGraph with class and method nodes + call edges.
     """
     _ensure_networkx()
-
-    G = nx.DiGraph()
-    total_files = 0
-
-    # Normalize to Path objects
     smali_dirs = [Path(sd) for sd in smali_dirs]
-
-    # Collect all smali file paths
-    file_tasks: list[tuple[Path, Path]] = []  # (fpath, base_dir)
+    file_tasks: list[tuple[str, str]] = []
     for sd in smali_dirs:
         if not sd.is_dir():
             continue
         for root, _dirs, files in os.walk(sd):
+            check_cancelled()
             for fname in files:
                 if fname.endswith(".smali"):
-                    file_tasks.append((Path(root) / fname, sd))
+                    file_tasks.append((str(Path(root) / fname), str(sd)))
 
-    total_files = len(file_tasks)
-    if total_files == 0:
-        return G
+    if not file_tasks:
+        return nx.DiGraph()
 
-    # Parse files in parallel — each returns (nodes, edges, class_attrs)
-    graph_lock = Lock()
-    files_done = [0]  # mutable counter for closure
-
-    def _parse_worker(args: tuple[Path, Path]):
-        fpath, base_dir = args
-        return _parse_smali_to_data(fpath, base_dir)
-
-    futures = {_GRAPH_POOL.submit(_parse_worker, task): task for task in file_tasks}
-    for future in as_completed(futures):
+    if pool != "thread":
         try:
-            data = future.result(timeout=60)
-            if data is None:
-                continue
-            nodes, edges, class_attrs = data
-
-            with graph_lock:
-                for node_id, attrs in nodes:
-                    G.add_node(node_id, **attrs)
-                for src, dst, attrs in edges:
-                    G.add_edge(src, dst, **attrs)
-                for node_id, key, val in class_attrs:
-                    if node_id in G.nodes:
-                        G.nodes[node_id][key] = val
-
-                files_done[0] += 1
-                if progress_callback and files_done[0] % 50 == 0:
-                    pct = files_done[0] / total_files * 100
-                    progress_callback(
-                        pct,
-                        f"Building graph: {files_done[0]}/{total_files} files",
-                    )
+            return _parse_graph_pool(file_tasks, progress_callback, kind="process")
+        except ToolCancelled:
+            raise
         except Exception:
-            continue
-
-    # Store metadata
-    G.graph["total_files"] = total_files
-    G.graph["total_classes"] = sum(
-        1 for _, d in G.nodes(data=True) if d.get("type") == "class"
-    )
-    G.graph["total_methods"] = sum(
-        1 for _, d in G.nodes(data=True) if d.get("type") == "method"
-    )
-    G.graph["total_edges"] = G.number_of_edges()
-    G.graph["built_at"] = time.time()
-
-    return G
+            _log.debug("process pool graph parse failed; using threads", exc_info=True)
+    return _parse_graph_pool(file_tasks, progress_callback, kind="thread")
 
 
 def _parse_smali_to_data(

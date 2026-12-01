@@ -14,18 +14,30 @@ Design goals:
 from __future__ import annotations
 
 import json
+import logging
+import multiprocessing
 import os
 import pickle
 import re
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from threading import Lock
 from typing import Any, Sequence
 
 from apk_agent.parallelism import recommended_file_scan_workers
+from apk_agent.progress import ToolCancelled, check_cancelled
+
+_log = logging.getLogger(__name__)
+_POOL_CHUNK = 200
+_POOL_STALL_SEC = 180
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +254,17 @@ class SmaliMethod:
         live_out = [set() for _ in self.instructions]
 
         changed = True
+        max_iterations = max(1, 10 * len(blocks))
+        iteration = 0
         while changed:
+            iteration += 1
+            if iteration > max_iterations:
+                _log.warning(
+                    "liveness did not converge for %s after %s iterations",
+                    getattr(self, "full_signature", ""),
+                    max_iterations,
+                )
+                break
             changed = False
             for bb in reversed(blocks):
                 successor_live: set[str] = set()
@@ -426,6 +448,7 @@ _RE_CATCHALL = re.compile(
 _RE_NEW_INSTANCE = re.compile(r"new-instance\s+\w+,\s*(L[\w/$]+;)")
 _RE_NEW_ARRAY = re.compile(r"new-array\s+\w+,\s+\w+,\s*(\[[^\s,}#]+)")
 _RE_CHECK_CAST = re.compile(r"check-cast\s+\w+,\s*(\[[^\s,}#]+|L[\w/$]+;)")
+_RE_FIELD_ACCESS = re.compile(r"(L[\w/$]+;)->([\w$]+):([^\s,}#]+)")
 
 # Opcode classification sets
 _INVOKE_OPCODES = frozenset({
@@ -755,7 +778,7 @@ def _parse_instruction(raw_line: str, line_no: int) -> SmaliInstruction | None:
 
     # Extract field ref for *get/*put
     if instr.is_field_access:
-        m = re.search(r"(L[\w/$]+;)->([\w$]+):([^\s,}#]+)", stripped)
+        m = _RE_FIELD_ACCESS.search(stripped)
         if m:
             instr.target_field = f"{m.group(1)}->{m.group(2)}"
             instr.target_field_type = m.group(3)
@@ -820,11 +843,11 @@ def _parse_method(lines: list[str], start_idx: int, end_idx: int,
     branches = 0
     switches = 0
 
-    body_text = ""
+    body_parts: list[str] = []
     for i in range(start_idx + 1, end_idx):
         raw = lines[i]
         stripped = raw.strip()
-        body_text += stripped + "\n"
+        body_parts.append(stripped)
 
         # .locals / .registers
         if stripped.startswith(".locals"):
@@ -894,6 +917,10 @@ def _parse_method(lines: list[str], start_idx: int, end_idx: int,
     method.api_calls = list(set(api_calls))
     method.string_constants = string_constants
     method.complexity = branches + len(try_catches) + switches
+
+    body_text = "\n".join(body_parts)
+    if body_parts:
+        body_text += "\n"
 
     # Classify method
     for cat, pat in _CATEGORY_PATTERNS.items():
@@ -1043,70 +1070,178 @@ def parse_smali_file(file_path: Path, base_dir: Path | None = None) -> SmaliClas
 # Build full index from smali directories (parallel)
 # ---------------------------------------------------------------------------
 
-_PARSE_POOL = ThreadPoolExecutor(max_workers=recommended_file_scan_workers())
+def _parse_smali_chunk(tasks: list[tuple[str, str]]) -> list:
+    """Parse a chunk of smali files. Module-level so process pools can pickle it."""
+    parsed: list[SmaliClass | None] = []
+    for fpath, base in tasks:
+        check_cancelled()
+        try:
+            parsed.append(parse_smali_file(Path(fpath), Path(base) if base else None))
+        except ToolCancelled:
+            raise
+        except Exception:
+            parsed.append(None)
+    return parsed
+
+
+def _chunk_tasks(tasks: list[tuple[str, str]], size: int) -> list[list[tuple[str, str]]]:
+    step = max(1, size)
+    return [tasks[index:index + step] for index in range(0, len(tasks), step)]
+
+
+def _process_workers() -> int:
+    return max(1, min(recommended_file_scan_workers(), os.cpu_count() or 1))
+
+
+def _shutdown_executor(executor, *, kill_processes: bool = False) -> None:
+    if kill_processes:
+        processes = getattr(executor, "_processes", None) or {}
+        for proc in list(processes.values()):
+            try:
+                if proc is not None and proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception:
+        pass
+
+
+def _finalize_index(index: SmaliIndex, progress_callback, failed: int, skipped: int) -> SmaliIndex:
+    index.built_at = time.time()
+    index.total_instructions = sum(len(method.instructions) for method in index.methods.values())
+    index.failed_files = failed
+    index.skipped_files = skipped
+    if progress_callback:
+        progress_callback(
+            100,
+            f"Index built: {len(index.classes)} classes, "
+            f"{len(index.methods)} methods, "
+            f"{index.total_instructions} instructions"
+            + (f", skipped {skipped}, failed {failed}" if skipped or failed else ""),
+        )
+    return index
+
+
+def _run_parse_pool(
+    file_tasks: list[tuple[str, str]],
+    progress_callback: Any | None,
+    *,
+    kind: str,
+) -> SmaliIndex:
+    index = SmaliIndex()
+    total = len(file_tasks)
+    index.total_files = total
+    chunks = _chunk_tasks(file_tasks, _POOL_CHUNK)
+    workers = _process_workers()
+    max_in_flight = max(1, workers * 4)
+    kill_processes = kind == "process"
+    if kind == "process":
+        executor = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
+    else:
+        executor = ThreadPoolExecutor(max_workers=workers)
+
+    pending: dict = {}
+    chunk_iter = iter(chunks)
+    done = 0
+    failed = 0
+    skipped = 0
+
+    def _submit_more() -> None:
+        while len(pending) < max_in_flight:
+            try:
+                chunk = next(chunk_iter)
+            except StopIteration:
+                return
+            pending[executor.submit(_parse_smali_chunk, chunk)] = chunk
+
+    try:
+        _submit_more()
+        while pending:
+            check_cancelled()
+            finished, _not_done = wait(set(pending), timeout=_POOL_STALL_SEC, return_when=FIRST_COMPLETED)
+            if not finished:
+                skipped = sum(len(chunk) for chunk in pending.values())
+                skipped += sum(len(chunk) for chunk in chunk_iter)
+                _shutdown_executor(executor, kill_processes=kill_processes)
+                pending.clear()
+                break
+            for future in finished:
+                chunk = pending.pop(future)
+                try:
+                    payload = future.result()
+                except ToolCancelled:
+                    raise
+                except Exception:
+                    if kind == "process":
+                        raise
+                    failed += len(chunk)
+                    continue
+                if not isinstance(payload, list):
+                    raise TypeError("smali parse result is not a picklable list")
+                for cls in payload:
+                    done += 1
+                    if cls is not None:
+                        _merge_class(index, cls)
+                if progress_callback and (done % 100 == 0 or done == total):
+                    progress_callback(
+                        min(99, done / max(total, 1) * 100),
+                        f"Parsing smali: {done}/{total} files",
+                    )
+            _submit_more()
+    except ToolCancelled:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    except Exception:
+        _shutdown_executor(executor, kill_processes=kill_processes)
+        raise
+    else:
+        if pending:
+            _shutdown_executor(executor, kill_processes=kill_processes)
+        else:
+            _shutdown_executor(executor, kill_processes=False)
+    return _finalize_index(index, progress_callback, failed, skipped)
 
 
 def build_index(
     smali_dirs: Sequence[str | Path],
     progress_callback: Any | None = None,
+    *,
+    pool: str = "process",
 ) -> SmaliIndex:
     """Parse all smali files under *smali_dirs* and build a SmaliIndex.
 
-    Uses a CPU-aware parallel I/O worker count for fast parsing.
+    Uses a process pool (spawn) for file parsing, with a thread-pool fallback.
     ``progress_callback(pct: float, msg: str)`` is called periodically.
     """
-    index = SmaliIndex()
-
-    # Collect file tasks
-    file_tasks: list[tuple[Path, Path]] = []
+    file_tasks: list[tuple[str, str]] = []
     for sd in smali_dirs:
         sd = Path(sd)
         if not sd.is_dir():
             continue
         for root, _dirs, files in os.walk(sd):
+            check_cancelled()
             for fname in files:
                 if fname.endswith(".smali"):
-                    file_tasks.append((Path(root) / fname, sd))
+                    file_tasks.append((str(Path(root) / fname), str(sd)))
 
-    total = len(file_tasks)
-    if total == 0:
-        return index
+    if not file_tasks:
+        return SmaliIndex()
 
-    index.total_files = total
-    done = [0]
-    lock = Lock()
-
-    def _worker(args: tuple[Path, Path]) -> SmaliClass | None:
-        fpath, base = args
-        return parse_smali_file(fpath, base)
-
-    futures = {_PARSE_POOL.submit(_worker, t): t for t in file_tasks}
-
-    for future in as_completed(futures):
-        cls = future.result()
-        done[0] += 1
-
-        if progress_callback and done[0] % 100 == 0:
-            pct = done[0] / total * 100
-            progress_callback(pct, f"Parsing smali: {done[0]}/{total} files")
-
-        if cls is None:
-            continue
-
-        with lock:
-            _merge_class(index, cls)
-
-    index.built_at = time.time()
-    index.total_instructions = sum(
-        len(m.instructions) for m in index.methods.values()
-    )
-
-    if progress_callback:
-        progress_callback(100, f"Index built: {len(index.classes)} classes, "
-                          f"{len(index.methods)} methods, "
-                          f"{index.total_instructions} instructions")
-
-    return index
+    if pool != "thread":
+        try:
+            return _run_parse_pool(file_tasks, progress_callback, kind="process")
+        except ToolCancelled:
+            raise
+        except Exception:
+            _log.debug("process pool smali parse failed; using threads", exc_info=True)
+    return _run_parse_pool(file_tasks, progress_callback, kind="thread")
 
 
 def _merge_class(index: SmaliIndex, cls: SmaliClass) -> None:

@@ -775,7 +775,10 @@ def scan(index: "SmaliIndex", rules: list[DetectionRule] | None = None,
     findings: list[Finding] = []
     seen_keys: set[str] = set()  # dedup key = rule_id + class + method
 
+    from apk_agent.progress import check_cancelled
+
     for cls in index.classes.values():
+        check_cancelled()
         for method in cls.methods:
             for rule in rules:
                 # Quick filter: check interface/superclass requirements

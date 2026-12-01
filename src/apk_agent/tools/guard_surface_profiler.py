@@ -121,13 +121,21 @@ def profile_guard_and_revalidation_surface(index, *, focus_hint: str = "", max_c
     if index is None:
         return {"success": False, "error": "SmaliIndex is required"}
 
+    from apk_agent.progress import check_cancelled, report_progress
+
     focus_terms = [term.strip().lower() for term in focus_hint.split(",") if term.strip()]
     guard_clusters: list[dict[str, Any]] = []
     overwrite_points: list[dict[str, Any]] = []
     native_dynamic_boundaries: list[dict[str, Any]] = []
     revalidation_loops: list[dict[str, Any]] = []
 
-    for smali_class in index.classes.values():
+    classes = list(index.classes.values())
+    total_classes = len(classes)
+    for class_index, smali_class in enumerate(classes, start=1):
+        check_cancelled()
+        if class_index == 1 or class_index == total_classes or class_index % 50 == 0:
+            pct = (class_index / total_classes * 100) if total_classes else 0
+            report_progress(pct, f"Profiling guard surfaces: {class_index}/{total_classes} classes")
         if _is_third_party_path(smali_class.file_path):
             continue
 
