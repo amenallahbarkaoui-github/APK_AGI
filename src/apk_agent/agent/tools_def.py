@@ -156,7 +156,7 @@ def set_tool_context(config, project) -> None:
 
 
 def invalidate_graph_caches() -> None:
-    """Clear graph/index-derived runtime caches and on-disk artifacts.
+    """Clear graph/index-derived runtime caches.
 
     Kept as a compatibility helper for older graph/orchestrator code paths that
     still import this symbol directly from tools_def.
@@ -1054,14 +1054,14 @@ def update_scratchpad(key: str, value: str = "", mode: str = "set") -> str:
 
         current_value = scratchpad.get(key)
         scratchpad_preview = dict(list(scratchpad.items())[:20])
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "mode": mode,
             "key": key,
             "value": current_value,
             "scratchpad_size": len(scratchpad),
             "scratchpad_preview": scratchpad_preview,
-        }, ensure_ascii=False, indent=2)[:12000]
+        }, ensure_ascii=False, indent=2, max_chars=12000)
 
     return _safe_call(_run, "update_scratchpad")
 
@@ -1136,14 +1136,14 @@ def update_task_plan(plan_json: str, mode: str = "replace") -> str:
         _sync_task_plan_from_execution_plan(context)
         _append_plan_journal("task_plan_update", note=f"mode={mode}; {len(normalized)} tasks")
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "mode": mode,
             "task_plan": list(task_plan),
             "summary": _task_plan_summary(task_plan),
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
-        }, ensure_ascii=False, indent=2)[:16000]
+        }, ensure_ascii=False, indent=2, max_chars=16000)
 
     return _safe_call(_run, "update_task_plan")
 
@@ -1168,14 +1168,14 @@ def update_execution_plan(plan_json: str, mode: str = "replace", plan_mode: str 
             context.execution_plan.update(_default_execution_plan(plan_mode))
             _sync_task_plan_from_execution_plan(context)
             _append_plan_journal("execution_plan_cleared", note=reason or "manual clear")
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "mode": mode,
                 "execution_plan": _get_execution_plan(),
                 "execution_plan_summary": _execution_plan_summary(context.execution_plan),
                 "task_plan": _get_task_plan(),
                 "plan_journal": _get_plan_journal()[-8:],
-            }, ensure_ascii=False, indent=2)[:30000]
+            }, ensure_ascii=False, indent=2, max_chars=30000)
 
         try:
             payload = json.loads(plan_json)
@@ -1231,14 +1231,14 @@ def update_execution_plan(plan_json: str, mode: str = "replace", plan_mode: str 
         _sync_task_plan_from_execution_plan(context)
         _append_plan_journal("execution_plan_update", note=reason or f"mode={mode}", details={"mode": mode, "plan_mode": plan_mode_value})
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "mode": mode,
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(current_plan),
             "task_plan": _get_task_plan(),
             "plan_journal": _get_plan_journal()[-8:],
-        }, ensure_ascii=False, indent=2)[:30000]
+        }, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "update_execution_plan")
 
@@ -1282,7 +1282,7 @@ def edit_task_plan(
             _refresh_execution_plan(execution_plan)
             _sync_task_plan_from_execution_plan(context)
             _append_plan_journal("task_removed", task_id=int(item.get("id", 0) or 0), note=item.get("title", ""), details={"removed_ids": sorted(subtree_ids)})
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "mode": "delete",
                 "removed": removed,
@@ -1290,7 +1290,7 @@ def edit_task_plan(
                 "summary": _task_plan_summary(_get_task_plan()),
                 "execution_plan": _get_execution_plan(),
                 "execution_plan_summary": _execution_plan_summary(execution_plan),
-            }, ensure_ascii=False, indent=2)[:16000]
+            }, ensure_ascii=False, indent=2, max_chars=16000)
 
         if normalized_action in {"add_after", "add_child"}:
             text = effective_text
@@ -1314,7 +1314,7 @@ def edit_task_plan(
             _refresh_execution_plan(execution_plan)
             _sync_task_plan_from_execution_plan(context)
             _append_plan_journal(normalized_action, task_id=int(item.get("id", 0) or 0), note=text)
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "mode": normalized_action,
                 "inserted": new_task,
@@ -1322,7 +1322,7 @@ def edit_task_plan(
                 "summary": _task_plan_summary(_get_task_plan()),
                 "execution_plan": _get_execution_plan(),
                 "execution_plan_summary": _execution_plan_summary(execution_plan),
-            }, ensure_ascii=False, indent=2)[:20000]
+            }, ensure_ascii=False, indent=2, max_chars=20000)
 
         if normalized_action == "reorder":
             ordered_tasks = _sorted_execution_tasks(execution_plan)
@@ -1336,7 +1336,7 @@ def edit_task_plan(
             _refresh_execution_plan(execution_plan)
             _sync_task_plan_from_execution_plan(context)
             _append_plan_journal("task_reordered", task_id=int(item.get("id", 0) or 0), note=f"position={position}")
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "mode": "reorder",
                 "updated": dict(item),
@@ -1344,7 +1344,7 @@ def edit_task_plan(
                 "summary": _task_plan_summary(_get_task_plan()),
                 "execution_plan": _get_execution_plan(),
                 "execution_plan_summary": _execution_plan_summary(execution_plan),
-            }, ensure_ascii=False, indent=2)[:20000]
+            }, ensure_ascii=False, indent=2, max_chars=20000)
 
         if effective_text:
             text = effective_text
@@ -1363,7 +1363,7 @@ def edit_task_plan(
         _refresh_execution_plan(execution_plan, preferred_active_task_id=int(item.get("id", 0) or 0))
         _sync_task_plan_from_execution_plan(context)
         _append_plan_journal("task_updated", task_id=int(item.get("id", 0) or 0), note=item.get("status", "pending"))
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "mode": "edit",
             "updated": item,
@@ -1371,7 +1371,7 @@ def edit_task_plan(
             "summary": _task_plan_summary(_get_task_plan()),
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
-        }, ensure_ascii=False, indent=2)[:16000]
+        }, ensure_ascii=False, indent=2, max_chars=16000)
 
     return _safe_call(_run, "edit_task_plan")
 
@@ -1401,14 +1401,14 @@ def mark_task_done(task_id: int = 0, task_text: str = "") -> str:
         _refresh_execution_plan(execution_plan)
         _sync_task_plan_from_execution_plan(context)
         _append_plan_journal("task_done", task_id=int(item.get("id", 0) or 0), note=item.get("title", ""))
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "updated": item,
             "task_plan": _get_task_plan(),
             "summary": _task_plan_summary(_get_task_plan()),
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
-        }, ensure_ascii=False, indent=2)[:16000]
+        }, ensure_ascii=False, indent=2, max_chars=16000)
 
     return _safe_call(_run, "mark_task_done")
 
@@ -1440,12 +1440,12 @@ def set_active_plan_task(task_id: int = 0, task_text: str = "") -> str:
         _sync_task_plan_from_execution_plan(context)
         _append_plan_journal("active_task_set", task_id=int(selected.get("id", 0) or 0), note=selected.get("title", ""))
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "active_task_id": int(execution_plan.get("active_task_id", 0) or 0),
             "active_task_path": list(execution_plan.get("active_task_path") or []),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
-        }, ensure_ascii=False, indent=2)[:16000]
+        }, ensure_ascii=False, indent=2, max_chars=16000)
 
     return _safe_call(_run, "set_active_plan_task")
 
@@ -1538,7 +1538,7 @@ def record_plan_outcome(
             },
         )
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "updated": item,
             "inserted_tasks": inserted_tasks,
@@ -1546,7 +1546,7 @@ def record_plan_outcome(
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
             "plan_journal": _get_plan_journal()[-10:],
-        }, ensure_ascii=False, indent=2)[:30000]
+        }, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "record_plan_outcome")
 
@@ -1571,13 +1571,13 @@ def get_execution_plan_status(max_tasks: int = 25) -> str:
                 "blockers": _task_blockers(execution_plan, item),
             })
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "execution_plan": _get_execution_plan(),
             "execution_plan_summary": _execution_plan_summary(execution_plan),
             "task_sample": sample,
             "plan_journal": _get_plan_journal()[-12:],
-        }, ensure_ascii=False, indent=2)[:30000]
+        }, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "get_execution_plan_status")
 
@@ -1628,9 +1628,147 @@ def _project_jadx_dir() -> Path | None:
 # ---------------------------------------------------------------------------
 # Large tool output handling — preserve full data without flooding the model
 # ---------------------------------------------------------------------------
-_TOOL_OUTPUT_SPILL_THRESHOLD = 16_000
+_TOOL_OUTPUT_SPILL_THRESHOLD = 8_000
+_TOOL_OUTPUT_INLINE_JSON_CEILING = 16_000
 _TOOL_OUTPUT_TEXT_PREVIEW = 3_800
 _TOOL_OUTPUT_TEXT_TAIL_PREVIEW = 2_200
+
+
+def _tool_output_limits() -> tuple[int, int]:
+    raw = os.environ.get("TOOL_SPILL_CHARS", "")
+    text_value = str(raw).strip()
+    if text_value:
+        try:
+            value = int(text_value)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value, value
+    spill = _TOOL_OUTPUT_SPILL_THRESHOLD
+    ceiling = _TOOL_OUTPUT_INLINE_JSON_CEILING
+    try:
+        spill = int(spill)
+        ceiling = int(ceiling)
+    except (TypeError, ValueError):
+        return 8000, 16000
+    if spill <= 0 or ceiling <= 0:
+        return 8000, 16000
+    if spill != 8000:
+        return spill, spill
+    return spill, ceiling
+
+
+def _cap_json_lists(value, max_items: int):
+    if isinstance(value, list):
+        truncated = len(value) > max_items
+        capped_items = []
+        for item in value[:max_items]:
+            capped, child = _cap_json_lists(item, max_items)
+            capped_items.append(capped)
+            truncated = truncated or child
+        return capped_items, truncated
+    if isinstance(value, dict):
+        capped = {}
+        truncated = False
+        for key, item in value.items():
+            child_value, child = _cap_json_lists(item, max_items)
+            capped[key] = child_value
+            truncated = truncated or child
+        return capped, truncated
+    return value, False
+
+
+def _dump_json(payload, dump_kwargs: dict) -> str:
+    try:
+        return json.dumps(payload, **dump_kwargs)
+    except TypeError:
+        return json.dumps(payload, default=str, **dump_kwargs)
+
+
+def _dump_tool_payload(payload, *, max_chars: int | None = None, **dump_kwargs) -> str:
+    dump_kwargs.setdefault("ensure_ascii", False)
+    text_value = _dump_json(payload, dump_kwargs)
+    if not isinstance(max_chars, int) or max_chars <= 0 or len(text_value) <= max_chars:
+        return text_value
+    if not isinstance(payload, (dict, list)):
+        return text_value
+    fitting = None
+    smallest = None
+    for cap in (1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+        capped, truncated = _cap_json_lists(payload, cap)
+        if not truncated:
+            continue
+        if isinstance(capped, dict):
+            capped = dict(capped)
+            capped["truncated"] = True
+        else:
+            capped = {"truncated": True, "items": capped}
+        candidate = _dump_json(capped, dump_kwargs)
+        smallest = candidate
+        if len(candidate) <= max_chars:
+            fitting = candidate
+            break
+    if fitting is not None:
+        return fitting
+    if smallest is not None:
+        return smallest
+    return text_value
+
+
+def _parse_json_payload(result: str):
+    stripped = result.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(result)
+    except json.JSONDecodeError:
+        return None
+
+
+def _shrink_json_strings(value, limit: int):
+    if isinstance(value, str):
+        if len(value) <= limit:
+            return value
+        return value[:limit]
+    if isinstance(value, list):
+        return [_shrink_json_strings(item, limit) for item in value[:6]]
+    if isinstance(value, dict):
+        return {
+            key: _shrink_json_strings(item, limit)
+            for key, item in list(value.items())[:30]
+        }
+    return value
+
+
+def _spill_failure_envelope(tool_name: str, result: str, error: str) -> str:
+    parsed = _parse_json_payload(result)
+    if isinstance(parsed, (dict, list)):
+        capped, _truncated = _cap_json_lists(parsed, 4)
+        if isinstance(capped, dict):
+            body = dict(capped)
+        else:
+            body = {"items": capped}
+        body["truncated"] = True
+        body["tool_output_spilled"] = False
+        body["tool_name"] = tool_name
+        body["spill_error"] = error[:300]
+        rendered = json.dumps(body, ensure_ascii=False)
+        if len(rendered) > 8000:
+            shrunk = _shrink_json_strings(body, 180)
+            if isinstance(shrunk, dict):
+                shrunk["truncated"] = True
+                rendered = json.dumps(shrunk, ensure_ascii=False)
+        if len(rendered) <= 8000:
+            return rendered
+    return json.dumps({
+        "truncated": True,
+        "tool_output_spilled": False,
+        "tool_name": tool_name,
+        "spill_error": error[:300],
+        "output_chars": len(result),
+        "content_format": "json" if parsed is not None else "text",
+        "preview": result[:1200],
+    }, ensure_ascii=False)
 
 
 def _tool_payload_dir() -> Path:
@@ -1755,15 +1893,19 @@ def _materialize_tool_output(tool_name: str, result: str) -> str:
     disk and return a small envelope with a summary and a file path that the
     agent can inspect later via read_file().
     """
-    if not isinstance(result, str) or len(result) <= _TOOL_OUTPUT_SPILL_THRESHOLD:
+    spill_limit, inline_json_ceiling = _tool_output_limits()
+    if not isinstance(result, str) or len(result) <= spill_limit:
+        return result
+    parsed = _parse_json_payload(result)
+    if parsed is not None and len(result) <= inline_json_ceiling:
         return result
 
     try:
-        suffix = ".json" if result.lstrip().startswith(("{", "[")) else ".txt"
+        suffix = ".json" if parsed is not None or result.lstrip().startswith(("{", "[")) else ".txt"
         output_path = _tool_payload_dir() / f"{tool_name}_{uuid.uuid4().hex[:10]}{suffix}"
         output_path.write_text(result, encoding="utf-8")
-    except OSError:
-        return result
+    except (OSError, AttributeError, RuntimeError) as exc:
+        return _spill_failure_envelope(tool_name, result, str(exc))
 
     envelope = {
         "tool_output_spilled": True,
@@ -2690,7 +2832,7 @@ def sign_apk() -> str:
             return ""
         return (
             "\n\n--- manual signing fallback ---\n"
-            + json.dumps(payload, ensure_ascii=False, indent=2)[:5000]
+            + _dump_tool_payload(payload, ensure_ascii=False, indent=2, max_chars=5000)
         )
 
     if not unsigned.is_file() and not aligned.is_file():
@@ -2801,7 +2943,7 @@ def sign_apk() -> str:
             alignment_note
             + failure.to_llm_str()
             + "\n\n--- certificate analysis ---\n"
-            + json.dumps(cert_info, ensure_ascii=False, indent=2)[:5000]
+            + _dump_tool_payload(cert_info, ensure_ascii=False, indent=2, max_chars=5000)
             + _manual_sign_handoff_note()
         )
 
@@ -2825,7 +2967,7 @@ def sign_apk() -> str:
                 alignment_note
                 + failure.to_llm_str()
                 + "\n\n--- certificate analysis ---\n"
-                + json.dumps(cert_info, ensure_ascii=False, indent=2)[:5000]
+                + _dump_tool_payload(cert_info, ensure_ascii=False, indent=2, max_chars=5000)
             )
 
         xapk_errors = validate_apk(final_artifact, _config.max_apk_size_mb)
@@ -2846,25 +2988,25 @@ def sign_apk() -> str:
                 alignment_note
                 + failure.to_llm_str()
                 + "\n\n--- certificate analysis ---\n"
-                + json.dumps(cert_info, ensure_ascii=False, indent=2)[:5000]
+                + _dump_tool_payload(cert_info, ensure_ascii=False, indent=2, max_chars=5000)
             )
 
         xapk_note = (
             "\n\n--- xapk bundle ---\n"
-            + json.dumps({
+            + _dump_tool_payload({
                 "success": True,
                 "signed_apk": str(signed_path),
                 "final_artifact": str(final_artifact),
                 "split_apks": list(getattr(_project, "xapk_split_apk_entries", []) or []),
                 "obb_files": list(getattr(_project, "xapk_obb_entries", []) or []),
-            }, ensure_ascii=False, indent=2)[:5000]
+            }, ensure_ascii=False, indent=2, max_chars=5000)
         )
 
     return (
         alignment_note
         + result.to_llm_str()
         + "\n\n--- certificate analysis ---\n"
-        + json.dumps(cert_info, ensure_ascii=False, indent=2)[:5000]
+        + _dump_tool_payload(cert_info, ensure_ascii=False, indent=2, max_chars=5000)
         + xapk_note
     )
 
@@ -2876,7 +3018,7 @@ def analyze_dex_method_pressure() -> str:
 
     def _run():
         result = _analyze(_project.apktool_dir)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "analyze_dex_method_pressure")
 
@@ -2888,7 +3030,7 @@ def map_dex_topology() -> str:
 
     def _run():
         result = _map(_project.apktool_dir)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "map_dex_topology")
 
@@ -2900,7 +3042,7 @@ def extract_dependency_graph(focus_hint: str = "", max_nodes: int = 80) -> str:
 
     def _run():
         result = _extract(_project.apktool_dir, focus_hint=focus_hint, max_nodes=max_nodes)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "extract_dependency_graph", _cache_hint=f"{focus_hint}:{max_nodes}")
 
@@ -2930,7 +3072,7 @@ def resolve_dex_target(
             estimated_new_method_refs=estimated_new_method_refs,
             avoid_roots=avoid_roots,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -2964,7 +3106,7 @@ def plan_dex_injection(
             purpose=purpose,
             estimated_new_methods=estimated_new_methods,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -3004,7 +3146,7 @@ def emit_smali_helper_bundle(
                 "errors": result.get("errors", [])[:5],
                 "tool": "emit_smali_helper_bundle",
             })
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "emit_smali_helper_bundle")
 
@@ -3042,7 +3184,7 @@ def relocate_smali_tree(
                 "errors": errors[:5] if isinstance(errors, list) else [],
                 "tool": "relocate_smali_tree",
             })
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "relocate_smali_tree")
 
@@ -3080,7 +3222,7 @@ def rewrite_smali_references(
                 "errors": result.get("errors", [])[:5],
                 "tool": "rewrite_smali_references",
             })
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "rewrite_smali_references")
 
@@ -3102,7 +3244,7 @@ def validate_dex_integrity(expected_descriptors_json: str = "", touched_paths_js
             if isinstance(payload, list):
                 touched = [str(item) for item in payload if str(item).strip()]
         result = _validate(_project.apktool_dir, expected_descriptors=expected, touched_paths=touched)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(
         _run,
@@ -3134,7 +3276,7 @@ def plan_dex_auto_remediation(
             target_package=target_package,
             focus_hint=focus_hint,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(
         _run,
@@ -3150,7 +3292,7 @@ def plan_injection_fallback_strategies(objective: str = "", helper_scope: str = 
 
     def _run():
         result = _plan(_project.apktool_dir, objective=objective, helper_scope=helper_scope, build_error=build_error)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -3171,7 +3313,7 @@ def plan_self_healing_build_loop(build_error: str = "", objective: str = "", hel
             if isinstance(payload, dict):
                 helper_files = {str(key): str(value) for key, value in payload.items()}
         result = _plan(_project.apktool_dir, build_error=build_error, objective=objective, helper_files=helper_files)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -3228,7 +3370,7 @@ def extract_strings() -> str:
 
     def _run():
         result = _extract(str(_project.apk_path))
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "extract_strings")
 
 
@@ -3253,7 +3395,7 @@ def parse_manifest() -> str:
 
     manifest_path = _project.apktool_dir / "AndroidManifest.xml"
     result = _parse(manifest_path)
-    return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+    return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
 
 @tool
@@ -3338,7 +3480,7 @@ def identify_app_packages() -> str:
                                         else:
                                             smali_app_pkgs.add(pkg2)
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "main_package": main_pkg,
             "target_packages": sorted(target_pkgs),
@@ -3349,7 +3491,7 @@ def identify_app_packages() -> str:
                 f"Focus analysis on: {', '.join(sorted(target_pkgs))}. "
                 f"Found {len(third_party_found)} third-party SDK packages that will be auto-excluded from searches."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "identify_app_packages")
 
@@ -3379,7 +3521,7 @@ def find_resource_colors(color_family: str = "", exclude_third_party: bool = Tru
             color_family=color_family.strip() or None,
             exclude_third_party=exclude_third_party,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "find_resource_colors", _cache_hint=f"{color_family}:{exclude_third_party}")
 
@@ -3399,7 +3541,7 @@ def find_resource_styles(exclude_third_party: bool = True) -> str:
 
     def _run():
         result = _find(_project.apktool_dir, exclude_third_party=exclude_third_party)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "find_resource_styles", _cache_hint=str(exclude_third_party))
 
@@ -3445,7 +3587,7 @@ def list_resource_drawables(color_filter: str = "") -> str:
 
     def _run():
         result = _list(_project.apktool_dir, color_filter=color_filter.strip() or None)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "list_resource_drawables", _cache_hint=color_filter)
 
@@ -3479,127 +3621,130 @@ def read_file(file_path: str, start_line: int = 0, end_line: int = 0) -> str:
     Returns: JSON with keys: success, file, total_lines, start_line, end_line,
     content (the file text), truncated (bool if output was capped).
     """
-    from apk_agent.tools.file_ops import read_file as _read
+    def _run():
+        from apk_agent.tools.file_ops import read_file as _read
 
-    # Use _resolve_file for consistent path resolution across all tools
-    p = _resolve_file(file_path)
+        # Use _resolve_file for consistent path resolution across all tools
+        p = _resolve_file(file_path)
 
-    # If _resolve_file couldn't find it, try additional jadx fallback locations
-    if not p.is_file():
-        _stripped = file_path.replace("\\", "/").lstrip("/")
-        for _pfx in (
-            "decompiled/jadx_src/sources/",
-            "decompiled/jadx_src/",
-            "decompiled/apktool/",
-            "decompiled/",
-        ):
-            if _stripped.startswith(_pfx):
-                _stripped = _stripped[len(_pfx):]
-                break
-
-        candidates = [
-            Path(_project.workspace_path) / "decompiled" / "jadx_src" / "sources" / _stripped,
-            Path(_project.workspace_path) / "decompiled" / "jadx_src" / _stripped,
-            _project.jadx_dir / _stripped,
-            Path(_project.workspace_path) / file_path,
-        ]
-        for c in candidates:
-            if c.is_file():
-                p = c
-                break
-
-    # If still not found, search for the filename in jadx and smali dirs
-    if not p.is_file():
-        fname = Path(file_path.replace("\\", "/")).name
-        nearby: list[str] = []
-
-        # --- Smart jadx path resolution ---
-        # jadx renames conflicting packages: "ui" → "p297ui", "a" → "a.1", etc.
-        # When the agent passes "jadx_src/sources/com/app/ui/Foo.java" but the
-        # real path is "jadx_src/sources/com/app/p297ui/Foo.java", a simple
-        # filename search gives too many false positives.  Instead, walk the
-        # requested path segments and try to find the closest existing directory
-        # at each level, tolerating jadx renames.
-        jadx_sources = _project.jadx_dir / "sources"
-        if jadx_sources.is_dir() and fname.endswith(".java"):
-            # Extract the package path the agent intended (e.g. "com/app/ui")
-            _stripped2 = file_path.replace("\\", "/").lstrip("/")
-            for _pfx2 in (
+        # If _resolve_file couldn't find it, try additional jadx fallback locations
+        if not p.is_file():
+            _stripped = file_path.replace("\\", "/").lstrip("/")
+            for _pfx in (
                 "decompiled/jadx_src/sources/",
                 "decompiled/jadx_src/",
-                "jadx_src/sources/",
-                "jadx_src/",
+                "decompiled/apktool/",
+                "decompiled/",
             ):
-                if _stripped2.startswith(_pfx2):
-                    _stripped2 = _stripped2[len(_pfx2):]
+                if _stripped.startswith(_pfx):
+                    _stripped = _stripped[len(_pfx):]
                     break
-            parts = _stripped2.split("/")
-            _cur = jadx_sources
-            _resolved = True
-            for i, seg in enumerate(parts[:-1]):  # all segments except filename
-                child = _cur / seg
-                if child.is_dir():
-                    _cur = child
-                else:
-                    # Try jadx-renamed variants: "ui" → "p*ui", "a" → "a.1"
-                    _found_alt = False
-                    if _cur.is_dir():
-                        for d in _cur.iterdir():
-                            if not d.is_dir():
-                                continue
-                            # Match "pNNNseg" pattern (jadx prefix rename)
-                            dname = d.name
-                            if dname.endswith(seg) and len(dname) > len(seg) and dname[0] == "p" and dname[1:-len(seg)].isdigit():
-                                _cur = d
-                                _found_alt = True
-                                break
-                            # Match "seg.N" pattern (jadx collision suffix)
-                            if dname.startswith(seg + ".") and dname[len(seg)+1:].isdigit():
-                                _cur = d
-                                _found_alt = True
-                                break
-                    if not _found_alt:
-                        _resolved = False
-                        break
-            if _resolved:
-                _final = _cur / parts[-1]
-                if _final.is_file():
-                    p = _final
 
-    # If still not found, fall back to filename-based search
-    if not p.is_file():
-        fname = Path(file_path.replace("\\", "/")).name
-        nearby: list[str] = []
-        # Search jadx sources
-        jadx_sources = _project.jadx_dir / "sources"
-        if jadx_sources.is_dir():
-            for hit in jadx_sources.rglob(fname):
-                nearby.append(str(hit))
-                if len(nearby) >= 5:
+            candidates = [
+                Path(_project.workspace_path) / "decompiled" / "jadx_src" / "sources" / _stripped,
+                Path(_project.workspace_path) / "decompiled" / "jadx_src" / _stripped,
+                _project.jadx_dir / _stripped,
+                Path(_project.workspace_path) / file_path,
+            ]
+            for c in candidates:
+                if c.is_file():
+                    p = c
                     break
-        # Search smali dirs for .smali equivalent
-        if fname.endswith(".java"):
-            smali_name = fname.replace(".java", ".smali")
-            for sd in _get_all_smali_dirs():
-                for hit in sd.rglob(smali_name):
+
+        # If still not found, search for the filename in jadx and smali dirs
+        if not p.is_file():
+            fname = Path(file_path.replace("\\", "/")).name
+            nearby: list[str] = []
+
+            # --- Smart jadx path resolution ---
+            # jadx renames conflicting packages: "ui" → "p297ui", "a" → "a.1", etc.
+            # When the agent passes "jadx_src/sources/com/app/ui/Foo.java" but the
+            # real path is "jadx_src/sources/com/app/p297ui/Foo.java", a simple
+            # filename search gives too many false positives.  Instead, walk the
+            # requested path segments and try to find the closest existing directory
+            # at each level, tolerating jadx renames.
+            jadx_sources = _project.jadx_dir / "sources"
+            if jadx_sources.is_dir() and fname.endswith(".java"):
+                # Extract the package path the agent intended (e.g. "com/app/ui")
+                _stripped2 = file_path.replace("\\", "/").lstrip("/")
+                for _pfx2 in (
+                    "decompiled/jadx_src/sources/",
+                    "decompiled/jadx_src/",
+                    "jadx_src/sources/",
+                    "jadx_src/",
+                ):
+                    if _stripped2.startswith(_pfx2):
+                        _stripped2 = _stripped2[len(_pfx2):]
+                        break
+                parts = _stripped2.split("/")
+                _cur = jadx_sources
+                _resolved = True
+                for i, seg in enumerate(parts[:-1]):  # all segments except filename
+                    child = _cur / seg
+                    if child.is_dir():
+                        _cur = child
+                    else:
+                        # Try jadx-renamed variants: "ui" → "p*ui", "a" → "a.1"
+                        _found_alt = False
+                        if _cur.is_dir():
+                            for d in _cur.iterdir():
+                                if not d.is_dir():
+                                    continue
+                                # Match "pNNNseg" pattern (jadx prefix rename)
+                                dname = d.name
+                                if dname.endswith(seg) and len(dname) > len(seg) and dname[0] == "p" and dname[1:-len(seg)].isdigit():
+                                    _cur = d
+                                    _found_alt = True
+                                    break
+                                # Match "seg.N" pattern (jadx collision suffix)
+                                if dname.startswith(seg + ".") and dname[len(seg)+1:].isdigit():
+                                    _cur = d
+                                    _found_alt = True
+                                    break
+                        if not _found_alt:
+                            _resolved = False
+                            break
+                if _resolved:
+                    _final = _cur / parts[-1]
+                    if _final.is_file():
+                        p = _final
+
+        # If still not found, fall back to filename-based search
+        if not p.is_file():
+            fname = Path(file_path.replace("\\", "/")).name
+            nearby: list[str] = []
+            # Search jadx sources
+            jadx_sources = _project.jadx_dir / "sources"
+            if jadx_sources.is_dir():
+                for hit in jadx_sources.rglob(fname):
                     nearby.append(str(hit))
-                    if len(nearby) >= 8:
+                    if len(nearby) >= 5:
                         break
-        if nearby:
-            # If we have exactly 1 match, auto-resolve it instead of erroring
-            if len(nearby) == 1:
-                p = Path(nearby[0])
-            else:
-                return json.dumps({
-                    "success": False,
-                    "error": f"File not found: {file_path}",
-                    "similar_files_found": nearby,
-                    "hint": "The exact path doesn't exist. Try one of the similar files above, "
-                            "or read the .smali version instead.",
-                }, ensure_ascii=False, indent=2)
+            # Search smali dirs for .smali equivalent
+            if fname.endswith(".java"):
+                smali_name = fname.replace(".java", ".smali")
+                for sd in _get_all_smali_dirs():
+                    for hit in sd.rglob(smali_name):
+                        nearby.append(str(hit))
+                        if len(nearby) >= 8:
+                            break
+            if nearby:
+                # If we have exactly 1 match, auto-resolve it instead of erroring
+                if len(nearby) == 1:
+                    p = Path(nearby[0])
+                else:
+                    return json.dumps({
+                        "success": False,
+                        "error": f"File not found: {file_path}",
+                        "similar_files_found": nearby,
+                        "hint": "The exact path doesn't exist. Try one of the similar files above, "
+                                "or read the .smali version instead.",
+                    }, ensure_ascii=False, indent=2)
 
-    result = _read(p, start_line=start_line, end_line=end_line)
-    return json.dumps(result, ensure_ascii=False, indent=2)[:12000]
+        result = _read(p, start_line=start_line, end_line=end_line)
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=12000)
+
+    return _safe_call(_run, "read_file")
 
 
 def _find_broken_smali_descriptors(content: str) -> list[str]:
@@ -3852,15 +3997,15 @@ def search_in_code(
                         all_matches.extend(jadx_result["matches"])
                 except Exception:
                     pass
-            return json.dumps({"matches": all_matches[:max_results],
+            return _dump_tool_payload({"matches": all_matches[:max_results],
                               "total": len(all_matches),
                               "smali_dirs_searched": len(smali_dirs)},
-                             ensure_ascii=False, indent=2)[:15000]
+                             ensure_ascii=False, indent=2, max_chars=15000)
         else:
             search_dir = _resolve_dir(directory, default="jadx")
             result = search_in_files(search_dir, pattern, file_extensions=exts,
                                       exclude_dirs=excl, max_results=max_results)
-            return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+            return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "search_in_code", _cache_hint=f"{pattern}:{directory}:{file_extensions}:{exclude_dirs}:{max_results}")
 
 
@@ -3896,7 +4041,7 @@ def list_files(
         exts = {e.strip().lower() for e in file_extensions.split(",")}
         result["files"] = [f for f in result["files"]
                            if any(f.lower().endswith(ext) for ext in exts)]
-    return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+    return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
 
 
 # ---------------------------------------------------------------------------
@@ -5037,7 +5182,7 @@ def analyze_subscription_model(smali_file: str) -> str:
         except Exception:
             pass
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "class_name": class_name,
             "super_class": super_class,
@@ -5064,7 +5209,7 @@ def analyze_subscription_model(smali_file: str) -> str:
                 + f"ALSO check the fields list — fields like 'role', 'dueTime', 'type', "
                 f"'expired' store subscription state. Trace who WRITES to these fields."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "analyze_subscription_model")
 
@@ -5166,7 +5311,7 @@ def trace_field_access(
                         else:
                             reads.append(entry)
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "class": class_descriptor,
             "field": field_name,
@@ -5175,7 +5320,7 @@ def trace_field_access(
             "total_writes": len(writes),
             "reads": reads[:40],
             "writes": writes[:40],
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "trace_field_access",
                       _cache_hint=f"{class_descriptor}:{field_name}")
@@ -5250,12 +5395,12 @@ def find_class_instantiations(class_descriptor: str) -> str:
                             break  # one match per line
 
         # Deduplicate init-calls that are part of new-instance (same file+method)
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "class": class_descriptor,
             "total_found": len(results),
             "instantiation_points": results[:60],
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "find_class_instantiations",
                       _cache_hint=class_descriptor)
@@ -6110,7 +6255,7 @@ def trace_data_pipeline(class_descriptor: str) -> str:
                 "writers": [w["file"] + ":" + str(w["line"]) for w in field_writes.get(fn, [])[:10]],
             })
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "class": class_descriptor,
             "entity_file": str(entity_file),
@@ -6126,7 +6271,7 @@ def trace_data_pipeline(class_descriptor: str) -> str:
                 "generate_constructor_override. Fields with read_count > 0 from "
                 "external classes indicate direct field access bypassing getters."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "trace_data_pipeline",
                       _cache_hint=class_descriptor)
@@ -6278,7 +6423,7 @@ def map_ui_gates(search_terms: str) -> str:
                 "code_references": code_refs.get(name, [])[:10],
             })
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "search_terms": terms,
             "total_string_matches": len(string_matches),
@@ -6288,7 +6433,7 @@ def map_ui_gates(search_terms: str) -> str:
                 "For each code_reference, use analyze_method_deep to understand "
                 "the gating logic, then patch with batch_patch_methods to suppress."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "map_ui_gates", _cache_hint=search_terms)
 
@@ -6420,7 +6565,7 @@ def patch_shared_prefs_reads(
                         "errors": [], "tool": "patch_shared_prefs_reads",
                     })
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": len(sites_patched) > 0,
             "pref_key": pref_key,
             "forced_value": forced_value,
@@ -6429,7 +6574,7 @@ def patch_shared_prefs_reads(
             "total_patched": len(sites_patched),
             "sites_found": sites_found[:30],
             "sites_patched": sites_patched[:30],
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "patch_shared_prefs_reads")
 
@@ -6540,7 +6685,7 @@ def identify_server_checks() -> str:
                             })
                             break
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "network_clients": network_clients,
             "total_api_endpoints": len(api_endpoints),
@@ -6552,7 +6697,7 @@ def identify_server_checks() -> str:
                 "Trace their response handlers to find where server data flows "
                 "into entity classes. Use trace_data_pipeline on the entity class."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "identify_server_checks", _cache_hint="server_checks")
 
@@ -6652,7 +6797,7 @@ def cross_reference_map(target: str) -> str:
 
                 string_constants = list(set(string_constants))
 
-                return json.dumps({
+                return _dump_tool_payload({
                     "success": True,
                     "target": target,
                     "target_file_found": True,
@@ -6671,7 +6816,7 @@ def cross_reference_map(target: str) -> str:
                     "field_reads": field_reads[:30],
                     "field_writes": field_writes[:30],
                     "string_constants": string_constants[:30],
-                }, ensure_ascii=False, indent=2)[:25000]
+                }, ensure_ascii=False, indent=2, max_chars=25000)
 
         # --- FALLBACK: File-scan path (for method targets or when SmaliIndex unavailable) ---
 
@@ -6753,7 +6898,7 @@ def cross_reference_map(target: str) -> str:
 
         string_constants = list(set(string_constants))
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "target": target,
             "target_file_found": target_file_found,
@@ -6771,7 +6916,7 @@ def cross_reference_map(target: str) -> str:
             "field_writes": field_writes[:30],
             "string_constants": string_constants[:30],
             "resource_refs": resource_refs[:20],
-        }, ensure_ascii=False, indent=2)[:25000]
+        }, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "cross_reference_map")
 
@@ -7155,7 +7300,7 @@ def find_dynamic_checks() -> str:
                     if stop:
                         break
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "total_lifecycle_checks": len(lifecycle_checks),
             "total_timer_checks": len(timer_checks),
@@ -7169,7 +7314,7 @@ def find_dynamic_checks() -> str:
                 "field/method they call. Timer-based checks are periodic — patch the "
                 "scheduled method or remove the timer registration."
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "find_dynamic_checks")
 
@@ -7308,7 +7453,7 @@ def extract_all_urls() -> str:
                             "resource_xml",
                         )
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "total_urls": len(seen_urls),
             "total_domains": len(domains),
@@ -7316,7 +7461,7 @@ def extract_all_urls() -> str:
             "url_domains": sorted(domains)[:30],
             "urls": urls[:_URL_RECORD_CAP],
             "deeplinks": deeplinks[:_DEEPLINK_CAP],
-        }, ensure_ascii=False, indent=2)[:25000]
+        }, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "extract_all_urls", _cache_hint="all_urls")
 
@@ -7641,7 +7786,7 @@ def verify_bypass_completeness() -> str:
             f"Bypass verification finished: {detailed_scans} detailed scans, {prefilter_skipped_files} files skipped before deep parsing",
         )
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "verdict": verdict,
             "patch_coverage_pct": round(coverage, 1),
@@ -7664,7 +7809,7 @@ def verify_bypass_completeness() -> str:
                 + (f"{len(remaining_ui)} UI gate strings still need patching. " if remaining_ui else "")
                 + ("Verdict: " + verdict)
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "verify_bypass_completeness", _cache_hint=cache_hint)
 
@@ -8372,7 +8517,7 @@ def scan_smali_classes(directory: Optional[str] = None) -> str:
 
     def _run():
         result = scan_smali_directory(d)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "scan_smali_classes", _cache_hint=str(directory))
 
 
@@ -8396,7 +8541,7 @@ def analyze_smali_class(file_path: str) -> str:
 
     p = _resolve_file(file_path)
     result = parse_smali_class(p)
-    return json.dumps(result, ensure_ascii=False, indent=2)[:12000]
+    return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=12000)
 
 
 @tool
@@ -8418,7 +8563,7 @@ def find_string_decryption_patterns(directory: Optional[str] = None) -> str:
 
     d = _resolve_dir(directory, default="apktool")
     result = find_string_decryption(d)
-    return json.dumps(result, ensure_ascii=False, indent=2)[:12000]
+    return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=12000)
 
 
 @tool
@@ -8444,7 +8589,7 @@ def find_method_xrefs(
 
     d = _resolve_dir(directory, default="apktool")
     result = find_method_calls(d, method_signature)
-    return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+    return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
 
 # ---------------------------------------------------------------------------
@@ -8480,7 +8625,7 @@ def scan_vulnerabilities(
 
     def _run():
         result = scan_directory(d, severity_filter=severity_filter)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "scan_vulnerabilities", _cache_hint=f"{directory}:{severity_filter}")
 
 
@@ -8563,19 +8708,19 @@ def context_search(
                     all_results.extend(result.get("results", []))
                     total += result.get("total_matches", 0)
                     files_searched += result.get("files_searched", 0)
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "files_searched": files_searched,
                 "total_matches": total,
                 "truncated": len(all_results) > 50,
                 "results": all_results[:50],
-            }, ensure_ascii=False, indent=2)[:15000]
+            }, ensure_ascii=False, indent=2, max_chars=15000)
         else:
             d = _resolve_dir(directory, default="jadx")
             result = search_with_context(d, pattern, context_lines=context_lines,
                                           file_extensions=exts, exclude_dirs=excl,
                                           exclude_packages=True)
-            return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+            return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "context_search", _cache_hint=f"{pattern}:{directory}:{context_lines}:{file_extensions}:{exclude_dirs}")
 
 
@@ -8628,12 +8773,12 @@ def multi_search(
             if isinstance(result, dict) and result.get("results"):
                 all_results.extend(result["results"])
 
-        return json.dumps({
+        return _dump_tool_payload({
             "patterns": pattern_list,
             "logic": logic,
             "total_matches": len(all_results),
             "results": all_results[:50],
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "multi_search", _cache_hint=f"{patterns}:{logic}:{directory}:{exclude_dirs}")
 
 
@@ -8672,12 +8817,12 @@ def xref_search(
             if isinstance(result, dict) and result.get("references"):
                 all_refs.extend(result["references"])
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "target": class_or_method,
             "search_type": search_type,
             "references": all_refs[:50],
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "xref_search", _cache_hint=f"{class_or_method}:{search_type}:{directory}")
 
 
@@ -8704,7 +8849,7 @@ def directory_overview(directory: Optional[str] = None) -> str:
 
     def _run():
         result = directory_stats(d)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "directory_overview", _cache_hint=str(directory))
 
 
@@ -8737,7 +8882,7 @@ def search_interceptors(directory: Optional[str] = None) -> str:
 
     def _run():
         result = search_network_interceptors(d)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "search_interceptors", _cache_hint=str(directory))
 
 
@@ -8765,7 +8910,7 @@ def search_native_code(directory: Optional[str] = None) -> str:
 
     def _run():
         result = search_native_bridges(d)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "search_native_code", _cache_hint=str(directory))
 
 
@@ -8793,7 +8938,7 @@ def search_dynamic_loaders(directory: Optional[str] = None) -> str:
 
     def _run():
         result = search_dynamic_loading(d)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "search_dynamic_loaders", _cache_hint=str(directory))
 
 
@@ -8819,7 +8964,7 @@ def analyze_network_config() -> str:
 
     def _run():
         result = _analyze(_project.apktool_dir)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:12000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=12000)
     return _safe_call(_run, "analyze_network_config")
 
 
@@ -8863,7 +9008,7 @@ def search_binary_strings(
             min_length=min_length,
             max_results=max_results,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "search_binary_strings", _cache_hint=f"{file_path}:{query}:{categories}:{min_length}:{max_results}")
 
 
@@ -8887,7 +9032,7 @@ def analyze_dart_aot(file_path: str) -> str:
     def _run():
         p = _resolve_project_path(file_path)
         result = _analyze(p)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "analyze_dart_aot", _cache_hint=str(file_path))
 
@@ -8911,7 +9056,7 @@ def build_dart_aot_index(file_path: str) -> str:
         p = _resolve_project_path(file_path)
         output = _project.outputs_dir / "dart_aot_index.json"
         result = _build(p, output_path=output)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "build_dart_aot_index", _cache_hint=str(file_path))
 
@@ -8961,7 +9106,7 @@ def locate_dart_aot_candidates(
             window_bytes=window_bytes,
             max_matches=max_matches,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -9106,7 +9251,7 @@ def patch_binary_strings(file_path: str, replacements_json: str) -> str:
                 "tool": "patch_binary_strings",
             })
 
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "patch_binary_strings")
 
 
@@ -9133,7 +9278,7 @@ def analyze_native_libs() -> str:
 
     def _run():
         result = _analyze(_project.apktool_dir)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
     return _safe_call(_run, "analyze_native_libs")
 
 
@@ -9150,7 +9295,7 @@ def analyze_native_re_core(file_path: str) -> str:
 
     def _run():
         result = _analyze(_resolve_project_path(file_path))
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "analyze_native_re_core", _cache_hint=str(file_path))
 
@@ -9162,7 +9307,7 @@ def plan_native_patch_targets(file_path: str, focus_hint: str = "", max_results:
 
     def _run():
         result = _plan(_resolve_project_path(file_path), focus_hint=focus_hint, max_results=max_results)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -9183,7 +9328,7 @@ def route_reverse_engineering_workflow(objective: str = "", focus_hint: str = ""
             objective=objective,
             focus_hint=focus_hint,
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -9212,7 +9357,7 @@ def analyze_certificate() -> str:
 
     def _run():
         result = _analyze(_project.apk_path)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "analyze_certificate")
 
 
@@ -9249,7 +9394,7 @@ def score_permissions() -> str:
                 "note": "No permissions found or aapt2 failed. Try parse_manifest instead.",
             })
         result = _score(permissions)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:12000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=12000)
     return _safe_call(_run, "score_permissions")
 
 
@@ -9276,7 +9421,7 @@ def analyze_attack_surface() -> str:
     def _run():
         manifest_path = _project.apktool_dir / "AndroidManifest.xml"
         result = _analyze(manifest_path)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "analyze_attack_surface")
 
 
@@ -9333,7 +9478,7 @@ def load_evidence(category: str = "", severity: str = "") -> str:
 
     def _run():
         result = _load(_project.workspace_path, category=category, severity=severity)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "load_evidence")
 
 
@@ -9354,7 +9499,7 @@ def search_evidence(query: str) -> str:
 
     def _run():
         result = _search(_project.workspace_path, query)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "search_evidence")
 
 
@@ -9407,7 +9552,7 @@ def analyze_method_deep(smali_file: str, method_name: str) -> str:
     def _run():
         fpath = str(_resolve_file(smali_file))
         result = _analyze(fpath, method_name)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "analyze_method_deep")
 
 
@@ -9431,7 +9576,7 @@ def detect_protections() -> str:
 
     def _run():
         result = _detect(str(_project.apktool_dir))
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "detect_protections")
 
 
@@ -9455,7 +9600,7 @@ def trace_call_chain(target_method: str, depth: int = 3) -> str:
 
     def _run():
         result = _trace(str(_project.apktool_dir), target_method, depth=depth)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "trace_call_chain")
 
 
@@ -9478,7 +9623,7 @@ def reconstruct_strings(smali_file: str) -> str:
     def _run():
         fpath = str(_resolve_file(smali_file))
         result = _reconstruct(fpath)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "reconstruct_strings")
 
 
@@ -9494,7 +9639,7 @@ def find_entry_points() -> str:
     def _run():
         manifest_path = _project.apktool_dir / "AndroidManifest.xml"
         result = _find(manifest_path, _get_all_smali_dirs())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "find_entry_points")
 
@@ -9510,7 +9655,7 @@ def map_hierarchy(target_class: str = "") -> str:
 
     def _run():
         result = _map(_get_all_smali_dirs(), target_class=target_class.strip())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "map_hierarchy", _cache_hint=target_class)
 
@@ -9527,7 +9672,7 @@ def validate_patch(file_path: str) -> str:
     def _run():
         target = _resolve_file(file_path)
         result = _validate(target)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "validate_patch", _cache_hint=file_path)
 
@@ -9541,7 +9686,7 @@ def diff_patched_file(original_file: str, patched_file: str) -> str:
         original = _resolve_file(original_file)
         patched = _resolve_file(patched_file)
         result = _diff(original, patched)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "diff_patched_file", _cache_hint=f"{original_file}:{patched_file}")
 
@@ -9554,7 +9699,7 @@ def analyze_shared_prefs() -> str:
     def _run():
         search_dirs = [_project.jadx_dir, *_get_all_smali_dirs()]
         result = _analyze(search_dirs)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "analyze_shared_prefs")
 
@@ -9567,7 +9712,7 @@ def extract_native_strings(so_file: str, min_length: int = 6) -> str:
     def _run():
         target = _resolve_file(so_file)
         result = _extract(target, min_length=min_length)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "extract_native_strings", _cache_hint=f"{so_file}:{min_length}")
 
@@ -9579,7 +9724,7 @@ def scan_assets_secrets() -> str:
 
     def _run():
         result = _scan(_project.apktool_dir)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "scan_assets_secrets")
 
@@ -9619,7 +9764,7 @@ def refine_search(
         except json.JSONDecodeError:
             return json.dumps({"success": False, "error": "Invalid JSON in previous_results_json"})
         result = filter_results(prev, refine_pattern, context_lines=context_lines)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "refine_search", _cache_hint=f"{refine_pattern}:{context_lines}:{hash(previous_results_json)}")
 
 
@@ -9650,7 +9795,7 @@ def batch_read_smali_methods(
         except json.JSONDecodeError:
             return json.dumps({"success": False, "error": "Invalid JSON in file_method_pairs_json"})
         result = batch_read_methods(pairs, base_dir=str(_project.apktool_dir))
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "batch_read_smali_methods")
 
 
@@ -9703,7 +9848,7 @@ def smart_search(
     def _run():
         result = _smart(query, base_dirs, search_type=search_type, max_results=max_results,
                          exclude_packages=True)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "smart_search", _cache_hint=f"{query}:{search_type}:{directory}:{max_results}")
 
 
@@ -10062,7 +10207,7 @@ def graph_callers(method_name: str, depth: int = 3) -> str:
         if G is None:
             return json.dumps({"success": False, "error": "No code graph. Run build_graph_and_index first."})
         result = query_callers(G, method_name, depth=depth)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "graph_callers", _cache_hint=f"{method_name}:{depth}")
 
 
@@ -10088,7 +10233,7 @@ def graph_callees(method_name: str, depth: int = 2) -> str:
         if G is None:
             return json.dumps({"success": False, "error": "No code graph. Run build_graph_and_index first."})
         result = query_callees(G, method_name, depth=depth)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "graph_callees", _cache_hint=f"{method_name}:{depth}")
 
 
@@ -10114,7 +10259,7 @@ def graph_class_info(class_name: str) -> str:
         if G is None:
             return json.dumps({"success": False, "error": "No code graph. Run build_graph_and_index first."})
         result = query_class_info(G, class_name)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "graph_class_info", _cache_hint=class_name)
 
 
@@ -10140,7 +10285,7 @@ def graph_find_path(source_method: str, target_method: str) -> str:
         if G is None:
             return json.dumps({"success": False, "error": "No code graph. Run build_graph_and_index first."})
         result = query_path(G, source_method, target_method)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "graph_find_path", _cache_hint=f"{source_method}:{target_method}")
 
 
@@ -10177,7 +10322,7 @@ def graph_security_scan() -> str:
             100,
             f"graph_security_scan complete: {total_hits} hits in {result.get('categories_found', 0)} categories",
         )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "graph_security_scan")
 
 
@@ -10199,7 +10344,7 @@ def graph_stats() -> str:
         if G is None:
             return json.dumps({"success": False, "error": "No code graph available."})
         result = get_graph_stats(G)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:10000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=10000)
     return _safe_call(_run, "graph_stats")
 
 
@@ -10233,7 +10378,7 @@ def index_lookup_class(query: str) -> str:
         report_progress(80, f"Searching class index for '{query}'")
         result = lookup_class(idx, query)
         report_progress(100, f"index_lookup_class complete: {result.get('total_matches', 0)} matches")
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "index_lookup_class", _cache_hint=query)
 
 
@@ -10262,7 +10407,7 @@ def index_lookup_method(method_name: str) -> str:
         report_progress(80, f"Searching method index for '{method_name}'")
         result = lookup_method(idx, method_name)
         report_progress(100, f"index_lookup_method complete: {result.get('total_matches', 0)} matches")
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "index_lookup_method", _cache_hint=method_name)
 
 
@@ -10299,7 +10444,7 @@ def index_lookup_string(query: str) -> str:
         report_progress(80, f"Searching unified index for '{query}'")
         result = lookup_string(idx, query)
         report_progress(100, f"index_lookup_string complete: {result.get('total_matches', 0)} matches")
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "index_lookup_string", _cache_hint=query)
 
 
@@ -10323,7 +10468,7 @@ def index_lookup_package(package_name: str) -> str:
         if idx is None:
             return json.dumps({"success": False, "error": "No code index. Run build_graph_and_index first."})
         result = lookup_package(idx, package_name)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
     return _safe_call(_run, "index_lookup_package", _cache_hint=package_name)
 
 
@@ -10398,7 +10543,7 @@ def auto_patch_bypass(
             "errors": d.get("errors", []),
             "tool": "auto_patch_bypass",
         })
-        return json.dumps(d, ensure_ascii=False, indent=2)[:4000]
+        return _dump_tool_payload(d, ensure_ascii=False, indent=2, max_chars=4000)
     return _safe_call(_run, "auto_patch_bypass")
 
 
@@ -10597,7 +10742,7 @@ def remove_ads() -> str:
             "errors": d.get("errors", []),
             "tool": "remove_ads",
         })
-        return json.dumps(d, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(d, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "remove_ads")
 
 
@@ -11138,7 +11283,7 @@ def discover_entity_classes(keywords_json: str = '["premium","subscription","lic
         results.sort(key=lambda x: (-x["relevance_score"], -x["gate_methods"], x["class"]))
         report_progress(100, f"discover_entity_classes complete: {len(results)} ranked classes")
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "discovery_mode": discovery_mode,
             "total_entity_classes": len(results),
@@ -11151,7 +11296,7 @@ def discover_entity_classes(keywords_json: str = '["premium","subscription","lic
                 "For each top class: 1) cross_reference_map to see full usage, 2) analyze_subscription_model to find gate methods, "
                 "3) smart_entity_patch(mode='preview') or generate_constructor_override to plan the root-cause bypass."
             ),
-        }, ensure_ascii=False, indent=2)[:20000]
+        }, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "discover_entity_classes")
 
@@ -11235,7 +11380,7 @@ def detect_gate_chain(start_class: str) -> str:
                     "patch_all": [c["method"] for c in chain if c["type"] == "caller"][:10],
                 })
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "start_class": start_class,
             "total_gates": len(gate_methods),
@@ -11247,7 +11392,7 @@ def detect_gate_chain(start_class: str) -> str:
                 f"You must patch the gate_source AND any intermediate caller that also checks "
                 f"the return value. Use batch_patch_methods with all methods from 'patch_all'."
             ),
-        }, ensure_ascii=False, indent=2)[:20000]
+        }, ensure_ascii=False, indent=2, max_chars=20000)
 
     return _safe_call(_run, "detect_gate_chain")
 
@@ -11326,7 +11471,7 @@ def trace_field_writers(class_descriptor: str, field_name: str) -> str:
                 elif instr.opcode.startswith(("iget", "sget")):
                     readers.append(entry)
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "target_field": target_field,
             "total_writers": len(writers),
@@ -11341,7 +11486,7 @@ def trace_field_writers(class_descriptor: str, field_name: str) -> str:
                    if any(w["context"] == "deserializer" for w in writers) else
                    f"Patch the field initialization in constructors AND any setter methods.")
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "trace_field_writers")
 
@@ -11434,7 +11579,7 @@ def validate_patch_completeness(target_class: str) -> str:
         total_gates = len(patched_methods) + len(unpatched_methods)
         score = (len(patched_methods) / total_gates * 100) if total_gates > 0 else 0
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "target_class": target_class,
             "total_gate_methods": total_gates,
@@ -11451,7 +11596,7 @@ def validate_patch_completeness(target_class: str) -> str:
                 + (f"⚠️ {len(unpatched_children)} CHILD CLASS gates unpatched — these can override your patches!"
                    if unpatched_children else "")
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "validate_patch_completeness")
 
@@ -11485,7 +11630,7 @@ def smart_entity_patch(
     """
     def _run():
         from apk_agent.tools.semantic_graph import find_enforcement_surfaces as _find_surfaces
-        from apk_agent.tools.semantic_cache import get_cached_hidden_state_model as _recover_hidden_state_model
+        from apk_agent.tools.state_model_recovery import recover_hidden_state_model as _recover_hidden_state_model
         from apk_agent.tools.api_response_patcher import patch_api_response_flow as _patch_api_response_flow
 
         import re
@@ -11720,10 +11865,20 @@ def smart_entity_patch(
             candidates: list[dict] = []
             suppressed_guess_only: list[dict] = []
             for item in hidden_state_result.get("candidate_state_fields", []):
-                if item.get("class") != class_descriptor:
+                if not isinstance(item, dict) or item.get("class") != class_descriptor:
                     continue
-                if not bool(item.get("safe_for_auto_override", False)):
-                    if item.get("suggested_unlocked_value") is not None or item.get("likely_unlocked_value") is not None:
+                origin = str(item.get("value_origin", "") or "").strip().lower()
+                safe = item.get("safe_for_auto_override", False)
+                safe_for_override = safe is True or (
+                    isinstance(safe, str) and safe.strip().lower() in {"1", "true", "yes"}
+                )
+                guess_only = origin == "semantic_guess" or not safe_for_override
+                if guess_only:
+                    if (
+                        origin == "semantic_guess"
+                        or item.get("suggested_unlocked_value") is not None
+                        or item.get("likely_unlocked_value") is not None
+                    ):
                         suppressed_guess_only.append(item)
                     continue
                 if item.get("likely_unlocked_value") is None:
@@ -12352,7 +12507,7 @@ def frida_script_generator(class_descriptor: str) -> str:
         script_file = out_dir / f"frida_hook_{safe_name}.js"
         script_file.write_text(script_text, encoding="utf-8")
 
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "class": class_descriptor,
             "java_class": java_class,
@@ -12365,7 +12520,7 @@ def frida_script_generator(class_descriptor: str) -> str:
                 f"Saved to {script_file.name}. "
                 f"Run with: frida -U -l {script_file.name} -f <package_name>"
             ),
-        }, ensure_ascii=False, indent=2)[:15000]
+        }, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "frida_script_generator")
 
@@ -12391,8 +12546,9 @@ def diff_apk_variants(apk_path_1: str, apk_path_2: str) -> str:
     changed_fields, changed_resources.
     """
     def _run():
-        import subprocess
+        import shutil
         import tempfile
+        from apk_agent.tools.base import run_tool_command
 
         apk1 = Path(apk_path_1)
         apk2 = Path(apk_path_2)
@@ -12401,99 +12557,110 @@ def diff_apk_variants(apk_path_1: str, apk_path_2: str) -> str:
         if not apk2.exists():
             return json.dumps({"success": False, "error": f"APK not found: {apk_path_2}"})
 
-        # Decompile both to temp dirs
-        tmp1 = Path(tempfile.mkdtemp(prefix="apk_diff_1_"))
-        tmp2 = Path(tempfile.mkdtemp(prefix="apk_diff_2_"))
-
-        apktool_jar = _project.workspace_path.parent.parent / "tools" / "bin" / "apktool.jar"
-        for apk_path, out_dir in [(apk1, tmp1), (apk2, tmp2)]:
-            cmd = ["java", "-jar", str(apktool_jar), "d", str(apk_path), "-o", str(out_dir), "-f", "--no-res"]
+        tmp1 = None
+        tmp2 = None
+        method_re = re.compile(r"\.method\s+(.*?)\n(.*?)\.end method", re.DOTALL)
+        field_re = re.compile(r"\.field\s+(.+)")
+        try:
+            tmp1 = Path(tempfile.mkdtemp(prefix="apk_diff_1_"))
+            tmp2 = Path(tempfile.mkdtemp(prefix="apk_diff_2_"))
             try:
-                subprocess.run(cmd, capture_output=True, timeout=120, check=True)
-            except Exception as e:
-                return json.dumps({"success": False, "error": f"Failed to decompile {apk_path.name}: {e}"})
-
-        # Collect all smali files from both
-        def get_smali_files(base: Path) -> dict[str, Path]:
-            files = {}
-            for sd in base.iterdir():
-                if sd.is_dir() and sd.name.startswith("smali"):
-                    for f in sd.rglob("*.smali"):
-                        rel = str(f.relative_to(base)).replace("\\", "/")
-                        files[rel] = f
-            return files
-
-        files1 = get_smali_files(tmp1)
-        files2 = get_smali_files(tmp2)
-
-        only_in_2 = [k for k in files2 if k not in files1]  # Added in premium
-        only_in_1 = [k for k in files1 if k not in files2]  # Removed in premium
-        common = [k for k in files1 if k in files2]
-
-        # Diff common files
-        changed_methods: list[dict] = []
-        changed_fields: list[dict] = []
-
-        for rel in common[:500]:
-            try:
-                c1 = files1[rel].read_text(encoding="utf-8", errors="replace")
-                c2 = files2[rel].read_text(encoding="utf-8", errors="replace")
+                apktool_bin = _config.get_tool_path("apktool") or ""
             except Exception:
-                continue
-            if c1 == c2:
-                continue
-
-            # Find differing methods
-            import re
-            methods1 = {m.group(1): m.group(0) for m in re.finditer(r'\.method\s+(.*?)\n(.*?)\.end method', c1, re.DOTALL)}
-            methods2 = {m.group(1): m.group(0) for m in re.finditer(r'\.method\s+(.*?)\n(.*?)\.end method', c2, re.DOTALL)}
-
-            for method_sig in methods1:
-                if method_sig in methods2 and methods1[method_sig] != methods2[method_sig]:
-                    changed_methods.append({
-                        "file": rel,
-                        "method": method_sig[:80],
-                        "size_diff": len(methods2[method_sig]) - len(methods1[method_sig]),
+                apktool_bin = ""
+            if not apktool_bin:
+                apktool_bin = "apktool"
+            for apk_path, out_dir in ((apk1, tmp1), (apk2, tmp2)):
+                tool_result = run_tool_command(
+                    [apktool_bin, "d", str(apk_path), "-o", str(out_dir), "-f", "--no-res"],
+                    timeout=120,
+                )
+                if not tool_result.success:
+                    detail = (tool_result.stderr or tool_result.stdout or "apktool failed").strip()
+                    return json.dumps({
+                        "success": False,
+                        "error": f"Failed to decompile {apk_path.name}: {detail}",
                     })
 
-            # Find differing field declarations
-            fields1 = set(re.findall(r'\.field\s+(.+)', c1))
-            fields2 = set(re.findall(r'\.field\s+(.+)', c2))
-            for f in fields2 - fields1:
-                changed_fields.append({"file": rel, "field": f[:80], "change": "added_in_v2"})
-            for f in fields1 - fields2:
-                changed_fields.append({"file": rel, "field": f[:80], "change": "removed_in_v2"})
+            def get_smali_files(base: Path) -> dict[str, Path]:
+                files = {}
+                if not base.is_dir():
+                    return files
+                for sd in base.iterdir():
+                    if sd.is_dir() and sd.name.startswith("smali"):
+                        for f in sd.rglob("*.smali"):
+                            rel = str(f.relative_to(base)).replace("\\", "/")
+                            files[rel] = f
+                return files
 
-        # Clean up temp dirs
-        import shutil
-        try:
-            shutil.rmtree(tmp1)
-            shutil.rmtree(tmp2)
-        except Exception:
-            pass
+            files1 = get_smali_files(tmp1)
+            files2 = get_smali_files(tmp2)
 
-        # Filter to app classes only
-        only_in_2_filtered = [f for f in only_in_2 if not any(
-            f.startswith(f"smali/{p}") for p in ("android/", "androidx/", "com/google/", "kotlin/")
-        )][:50]
+            only_in_2 = [k for k in files2 if k not in files1]
+            only_in_1 = [k for k in files1 if k not in files2]
+            common = [k for k in files1 if k in files2]
+            file_cap = 500
+            compared = common[:file_cap]
+            files_truncated = len(common) > file_cap
 
-        return json.dumps({
-            "success": True,
-            "apk1": apk1.name,
-            "apk2": apk2.name,
-            "total_files_apk1": len(files1),
-            "total_files_apk2": len(files2),
-            "classes_only_in_apk2": only_in_2_filtered[:30],
-            "classes_only_in_apk1": only_in_1[:10],
-            "changed_methods": changed_methods[:50],
-            "changed_fields": changed_fields[:30],
-            "instruction": (
-                f"Compared {apk1.name} vs {apk2.name}: "
-                f"{len(only_in_2_filtered)} classes only in v2, "
-                f"{len(changed_methods)} method diffs, {len(changed_fields)} field diffs. "
-                f"Focus on changed methods with boolean/int returns — these are likely the premium gates."
-            ),
-        }, ensure_ascii=False, indent=2)[:20000]
+            changed_methods: list[dict] = []
+            changed_fields: list[dict] = []
+
+            for rel in compared:
+                try:
+                    c1 = files1[rel].read_text(encoding="utf-8", errors="replace")
+                    c2 = files2[rel].read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                if c1 == c2:
+                    continue
+
+                methods1 = {m.group(1): m.group(0) for m in method_re.finditer(c1)}
+                methods2 = {m.group(1): m.group(0) for m in method_re.finditer(c2)}
+
+                for method_sig in methods1:
+                    if method_sig in methods2 and methods1[method_sig] != methods2[method_sig]:
+                        changed_methods.append({
+                            "file": rel,
+                            "method": method_sig[:80],
+                            "size_diff": len(methods2[method_sig]) - len(methods1[method_sig]),
+                        })
+
+                fields1 = set(field_re.findall(c1))
+                fields2 = set(field_re.findall(c2))
+                for f in fields2 - fields1:
+                    changed_fields.append({"file": rel, "field": f[:80], "change": "added_in_v2"})
+                for f in fields1 - fields2:
+                    changed_fields.append({"file": rel, "field": f[:80], "change": "removed_in_v2"})
+
+            only_in_2_filtered = [f for f in only_in_2 if not any(
+                f.startswith(f"smali/{p}") for p in ("android/", "androidx/", "com/google/", "kotlin/")
+            )][:50]
+
+            return _dump_tool_payload({
+                "success": True,
+                "apk1": apk1.name,
+                "apk2": apk2.name,
+                "total_files_apk1": len(files1),
+                "total_files_apk2": len(files2),
+                "classes_only_in_apk2": only_in_2_filtered[:30],
+                "classes_only_in_apk1": only_in_1[:10],
+                "changed_methods": changed_methods[:50],
+                "changed_fields": changed_fields[:30],
+                "files_compared": len(compared),
+                "truncated": files_truncated,
+                "instruction": (
+                    f"Compared {apk1.name} vs {apk2.name}: "
+                    f"{len(only_in_2_filtered)} classes only in v2, "
+                    f"{len(changed_methods)} method diffs, {len(changed_fields)} field diffs. "
+                    f"Focus on changed methods with boolean/int returns — these are likely the premium gates."
+                ),
+            }, ensure_ascii=False, indent=2, max_chars=20000)
+        finally:
+            if tmp1 is not None:
+                shutil.rmtree(tmp1, ignore_errors=True)
+            if tmp2 is not None:
+                shutil.rmtree(tmp2, ignore_errors=True)
 
     return _safe_call(_run, "diff_apk_variants")
 
@@ -12608,7 +12775,7 @@ def unified_scan(severity_filter: Optional[str] = None, max_findings: int = 500)
         if idx is None:
             return json.dumps({"success": False, "error": "No SmaliIndex. Run build_smali_index first."})
         result = scan(idx, severity_filter=severity_filter, max_findings=max_findings)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
     return _safe_call(_run, "unified_scan", _cache_hint=f"{severity_filter}:{max_findings}")
 
 
@@ -12708,7 +12875,7 @@ def analyze_data_flow(class_name: str, method_name: str) -> str:
             return json.dumps({"success": False, "error": f"Method '{method_name}' not found in {cls.name}"})
         result = analyze_method_flow(target)
         result["class"] = cls.name
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "analyze_data_flow")
 
 
@@ -12739,7 +12906,7 @@ def run_taint_analysis(max_depth: int = 5, max_flows: int = 200) -> str:
         if idx is None:
             return json.dumps({"success": False, "error": "No SmaliIndex. Run build_smali_index first."})
         result = _run_taint(idx, max_depth=max_depth, max_flows=max_flows)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
     return _safe_call(_run, "run_taint_analysis", _cache_hint=f"{max_depth}:{max_flows}")
 
 
@@ -12763,7 +12930,7 @@ def find_hardcoded_crypto() -> str:
         if idx is None:
             return json.dumps({"success": False, "error": "No SmaliIndex. Run build_smali_index first."})
         result = _find_crypto(idx)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "find_hardcoded_crypto")
 
 
@@ -12952,7 +13119,7 @@ def generate_bypass_plans(
                     result["message"] = (
                         "No security protections detected to bypass, and the optional premium semantic planner did not find usable workflows."
                     )
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
     return _safe_call(_run, "generate_bypass_plans")
 
 
@@ -12984,7 +13151,7 @@ def analyze_manifest_deep() -> str:
         # Optionally pass the SmaliIndex for code cross-referencing
         idx = _ensure_smali_index()  # May return None — that's OK
         result = analyze_manifest(str(manifest_path), index=idx)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
     return _safe_call(_run, "analyze_manifest_deep")
 
 
@@ -13015,7 +13182,7 @@ def scan_cloud_secrets() -> str:
             if not apk_dir.is_dir():
                 return json.dumps({"success": False, "error": "No decompiled directory. Run apktool_decompile first."})
             result = scan_cloud_config_files(str(apk_dir))
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "scan_cloud_secrets")
 
 
@@ -13042,7 +13209,7 @@ def semantic_method_slice(class_name: str, method_name: str, max_depth: int = 2)
             return json.dumps({"success": False, "error": "No SmaliIndex. Run build_smali_index first."})
         graph = _ensure_graph()
         result = _semantic_slice(idx, class_name, method_name, graph=graph, max_depth=max_depth)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
     return _safe_call(_run, "semantic_method_slice", _cache_hint=f"{class_name}:{method_name}:{max_depth}")
 
 
@@ -13123,7 +13290,7 @@ def validate_patch_pipeline(target_class: str = "", include_global_gate_check: b
             except Exception as exc:
                 result["global_gate_check"] = {"success": False, "error": f"verify_bypass_completeness failed: {exc}"}
 
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
     return _safe_call(_run, "validate_patch_pipeline", _cache_hint=f"{target_class}:{include_global_gate_check}:{len(_patch_journal)}")
 
 
@@ -13139,7 +13306,7 @@ def generate_runtime_validation_plan(task: str = "") -> str:
 
     def _run():
         result = _runtime_plan(patch_journal=list(_patch_journal), task=task)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
     return _safe_call(_run, "generate_runtime_validation_plan", _cache_hint=f"{task}:{len(_patch_journal)}")
 
 
@@ -13215,7 +13382,7 @@ def profile_guard_and_revalidation_surface(focus_hint: str = "", max_clusters: i
         if idx is None:
             return json.dumps({"success": False, "error": "No SmaliIndex. Run build_smali_index first."})
         result = _profile(idx, focus_hint=focus_hint, max_clusters=max_clusters)
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "profile_guard_and_revalidation_surface", _cache_hint=f"{focus_hint}:{max_clusters}")
 
@@ -13255,7 +13422,7 @@ def build_app_knowledge_pack(
         pack_path = _app_knowledge_pack_path()
         save_result = save_app_knowledge_pack(pack, pack_path)
         set_runtime_slot("app_knowledge_pack", pack)
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "output_path": str(pack_path),
             "persisted": save_result.get("success", False),
@@ -13264,7 +13431,7 @@ def build_app_knowledge_pack(
             "identity": pack.get("identity", {}),
             "workflows": pack.get("knowledge", {}).get("workflows", []),
             "warnings": pack.get("warnings", []),
-        }, ensure_ascii=False, indent=2)[:25000]
+        }, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13284,7 +13451,7 @@ def summarize_app_knowledge() -> str:
             return json.dumps({"success": False, "error": "Application Knowledge Pack unavailable. Build it first."})
         result = _summarize_app_knowledge_pack(pack)
         result["output_path"] = str(_app_knowledge_pack_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "summarize_app_knowledge")
 
@@ -13318,7 +13485,7 @@ def query_app_knowledge(
             max_results=max_results,
         )
         result["output_path"] = str(_app_knowledge_pack_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13369,7 +13536,7 @@ def build_behavior_graph(
         save_result = save_behavior_graph(pack, pack_path)
         clear_runtime_slots("source_of_truth_pack")
         set_runtime_slot("behavior_graph_pack", pack)
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "output_path": str(pack_path),
             "persisted": save_result.get("success", False),
@@ -13377,7 +13544,7 @@ def build_behavior_graph(
             "summary": summarize_behavior_graph(pack).get("summary", {}),
             "identity": pack.get("identity", {}),
             "warnings": pack.get("warnings", []),
-        }, ensure_ascii=False, indent=2)[:25000]
+        }, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13397,7 +13564,7 @@ def summarize_behavior_graph() -> str:
             return json.dumps({"success": False, "error": "Behavior graph unavailable. Build it first."})
         result = _summarize_behavior_graph(pack)
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "summarize_behavior_graph")
 
@@ -13428,7 +13595,7 @@ def query_behavior_graph(
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13473,7 +13640,7 @@ def build_source_of_truth_pack(
         pack_path = _source_of_truth_pack_path()
         save_result = save_source_of_truth_pack(pack, pack_path)
         set_runtime_slot("source_of_truth_pack", pack)
-        return json.dumps({
+        return _dump_tool_payload({
             "success": True,
             "output_path": str(pack_path),
             "persisted": save_result.get("success", False),
@@ -13486,7 +13653,7 @@ def build_source_of_truth_pack(
             "authority_propagation_routes": pack.get("source_of_truth", {}).get("authority_propagation_graph", {}).get("routes", [])[:3],
             "lifecycle_highlights": pack.get("source_of_truth", {}).get("state_lifecycle_model", {}).get("risk_windows", [])[:5],
             "warnings": pack.get("warnings", []),
-        }, ensure_ascii=False, indent=2)[:25000]
+        }, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13506,7 +13673,7 @@ def summarize_source_of_truth() -> str:
             return json.dumps({"success": False, "error": "Source-of-truth pack unavailable. Build it first."})
         result = _summarize_source_of_truth_pack(pack)
         result["output_path"] = str(_source_of_truth_pack_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:15000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=15000)
 
     return _safe_call(_run, "summarize_source_of_truth")
 
@@ -13539,7 +13706,7 @@ def query_source_of_truth(
             max_results=max_results,
         )
         result["output_path"] = str(_source_of_truth_pack_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13565,7 +13732,7 @@ def locate_feature_controls(feature: str = "", class_name: str = "", method_name
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13590,7 +13757,7 @@ def recover_state_transitions(class_name: str = "", field_name: str = "", max_re
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13615,7 +13782,7 @@ def map_security_surfaces(focus_hint: str = "", class_name: str = "", max_result
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -13644,7 +13811,7 @@ def plan_runtime_hooks(focus_hint: str = "", class_name: str = "", max_results: 
         )
         result = _annotate_runtime_hook_plan(result, smali_index=get_runtime_slot("smali_index"))
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -14348,7 +14515,7 @@ def draft_runtime_menu_from_hooks(
                 PatchStrategy.STATIC_PATCH_ONLY.value: "smart_entity_patch",
                 PatchStrategy.NOT_SUITABLE_WITHOUT_EXTERNAL_RUNTIME.value: "frida_script_generator",
             }.get(recommended_next_strategy, "plan_runtime_menu_workflow")
-            return json.dumps({
+            return _dump_tool_payload({
                 "success": True,
                 "draft_mode": "no_menu_suitable_hooks",
                 "focus_hint": plan.get("focus_hint", focus_hint),
@@ -14362,7 +14529,7 @@ def draft_runtime_menu_from_hooks(
                     "No hook candidates were routed into the floating-menu lane for the current inputs.",
                     "Use the routing summary to continue through runtime_override, static_patch_only, or external-runtime flows instead of forcing a menu draft.",
                 ],
-            }, ensure_ascii=False, indent=2)[:30000]
+            }, ensure_ascii=False, indent=2, max_chars=30000)
         draft = _build_runtime_menu_spec_from_hook_plan(
             {**plan, "runtime_hooks": menu_hooks},
             title=(f"{class_name} Runtime Hooks" if class_name else "Runtime Hook Menu"),
@@ -14474,7 +14641,7 @@ def configure_runtime_menu_manifest(
                                 "errors": [],
                                 "tool": "configure_runtime_menu_manifest",
                         })
-                return json.dumps(result, ensure_ascii=False, indent=2)[:20000]
+                return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
 
         return _safe_call(_run, "configure_runtime_menu_manifest")
 
@@ -14494,7 +14661,7 @@ def analyze_network_behavior(focus_hint: str = "", max_results: int = 20) -> str
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -14518,7 +14685,7 @@ def recover_semantic_symbols(class_name: str = "", max_results: int = 12) -> str
             max_results=max_results,
         )
         result["output_path"] = str(_behavior_graph_path())
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(
         _run,
@@ -14572,7 +14739,7 @@ def patch_api_response_flow(
             "errors": result.get("errors", [])[:5],
             "tool": "patch_api_response_flow",
         })
-        return json.dumps(result, ensure_ascii=False, indent=2)[:30000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=30000)
 
     return _safe_call(_run, "patch_api_response_flow")
 
@@ -14612,7 +14779,7 @@ def inject_runtime_override_layer(rules_json: str, reapply_on_resume: bool = Fal
             "errors": result.get("errors", [])[:5],
             "tool": "inject_runtime_override_layer",
         })
-        return json.dumps(result, ensure_ascii=False, indent=2)[:25000]
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=25000)
 
     return _safe_call(_run, "inject_runtime_override_layer")
 

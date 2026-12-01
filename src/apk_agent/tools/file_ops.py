@@ -33,14 +33,21 @@ def read_file(path: str | Path, max_lines: int = 500, start_line: int = 0, end_l
         # Range mode: specific line range
         if start_line > 0:
             s = max(0, start_line - 1)
-            e = end_line if end_line > 0 else s + max_lines
+            requested_end = end_line if end_line > 0 else s + max_lines
+            if requested_end < s:
+                requested_end = s
+            range_capped = (requested_end - s) > max_lines
+            e = s + max_lines if range_capped else requested_end
             content = "\n".join(lines[s:e])
-            truncated = e < total
+            shown_end = min(e, total)
+            truncated = range_capped or e < total
             return {
                 "success": True,
                 "path": str(path),
                 "total_lines": total,
-                "showing": f"{s+1}-{min(e, total)}",
+                "start_line": s + 1 if total else 0,
+                "end_line": shown_end,
+                "showing": f"{s + 1}-{shown_end}" if total else "0-0",
                 "truncated": truncated,
                 "content": content,
             }
