@@ -1,0 +1,10 @@
+.env
+.venv
+.git
+workspace
+log.txt
+**/__pycache__
+**/.pytest_cache
+__pycache__
+.pytest_cache
+ptoject test

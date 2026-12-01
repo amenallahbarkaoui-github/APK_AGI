@@ -2776,14 +2776,14 @@ def test_configure_runtime_menu_manifest_is_idempotent(tmp_path: Path) -> None:
 
     first = configure_runtime_menu_manifest(
         apktool_dir,
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
         backup_dir=tmp_path / "backups",
         add_overlay_permission=True,
         require_foreground_service=True,
     )
     second = configure_runtime_menu_manifest(
         apktool_dir,
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
         backup_dir=tmp_path / "backups",
         add_overlay_permission=True,
         require_foreground_service=True,
@@ -2792,8 +2792,8 @@ def test_configure_runtime_menu_manifest_is_idempotent(tmp_path: Path) -> None:
     updated = manifest_path.read_text(encoding="utf-8")
 
     assert first["success"] is True
-    assert first["requested_overlay_mode"] == "overlay_primary"
-    assert first["effective_overlay_mode"] == "overlay_primary"
+    assert first["requested_overlay_mode"] == "system_overlay"
+    assert first["effective_overlay_mode"] == "system_overlay"
     assert first["risk_level"] == "high"
     assert "android.permission.SYSTEM_ALERT_WINDOW" in first["permissions_added"]
     assert "android.permission.FOREGROUND_SERVICE" in first["permissions_added"]
@@ -3101,7 +3101,8 @@ def test_runtime_menu_scaffold_keeps_overlay_registers_in_4bit_range(tmp_path: P
                 }
             ],
         },
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
+        require_foreground_service=True,
         backup_dir=tmp_path / "backups",
     )
 
@@ -3176,7 +3177,8 @@ def test_runtime_menu_scaffold_generates_unified_helper_package_settings(tmp_pat
                 "auto_start_overlay": False,
             },
         },
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
+        require_foreground_service=True,
         backup_dir=tmp_path / "backups",
     )
 
@@ -3192,7 +3194,7 @@ def test_runtime_menu_scaffold_generates_unified_helper_package_settings(tmp_pat
         "attach_retry_count": 3,
         "attach_retry_delay_ms": 125,
         "attach_root_strategy": "decor_first",
-        "overlay_fallback_on_attach_failure": True,
+        "overlay_fallback_on_attach_failure": False,
         "request_overlay_permission_on_fallback": True,
         "auto_start_overlay": False,
         "include_helper_actions": True,
@@ -3202,17 +3204,21 @@ def test_runtime_menu_scaffold_generates_unified_helper_package_settings(tmp_pat
         "add_overlay_settings_button": True,
         "add_restart_overlay_button": True,
     }
-    assert "Lapkagi/menu/MenuCompat;" in result["helper_classes"]
-    assert "Lapkagi/menu/MenuAttachRunnable;" in result["helper_classes"]
-    assert compat_smali.exists()
-    assert attach_runnable_smali.exists()
-    assert "__apkagi_request_overlay_access" in result["actions_generated"]
-    assert "__apkagi_open_overlay_settings" in result["actions_generated"]
-    assert "__apkagi_restart_overlay_service" in result["actions_generated"]
-    assert "__apkagi_reset_menu_position" in result["actions_generated"]
+    assert "Lapkagi/menu/OverlayMenuService;" in result["helper_classes"]
+    assert "Lapkagi/menu/OverlayMenuDragTouchListener;" in result["helper_classes"]
+    assert "Lapkagi/menu/MenuCompat;" not in result["helper_classes"]
+    assert "Lapkagi/menu/MenuAttachRunnable;" not in result["helper_classes"]
+    assert overlay_service_smali.exists()
+    assert not compat_smali.exists()
+    assert not attach_runnable_smali.exists()
+    assert "premium_toggle" in result["actions_generated"]
 
     bridge_text = bridge_smali.read_text(encoding="utf-8")
     actions_text = actions_smali.read_text(encoding="utf-8")
+    assert "__apkagi_request_overlay_access" in actions_text
+    assert "__apkagi_open_overlay_settings" in actions_text
+    assert "__apkagi_restart_overlay_service" in actions_text
+    assert "__apkagi_reset_menu_position" in actions_text
     service_text = overlay_service_smali.read_text(encoding="utf-8")
     install_block = re.search(
         r"\.method private static installUnsafe\(Landroid/content/Context;\)V\n(?P<body>.*?)\n\.end method",
@@ -3221,11 +3227,11 @@ def test_runtime_menu_scaffold_generates_unified_helper_package_settings(tmp_pat
     )
 
     assert install_block is not None
-    assert "scheduleAttachUnsafe(Landroid/app/Activity;I)V" in bridge_text
-    assert "attachAttempt(Landroid/app/Activity;I)V" in bridge_text
-    assert "handleAttachMiss(Landroid/app/Activity;I)V" in bridge_text
-    assert "Lapkagi/menu/MenuCompat;->resolveAttachRoot(Landroid/app/Activity;)Landroid/view/ViewGroup;" in bridge_text
-    assert "Lapkagi/menu/MenuAttachRunnable;-><init>(Landroid/app/Activity;I)V" in bridge_text
+    assert "scheduleAttachUnsafe(Landroid/app/Activity;I)V" not in bridge_text
+    assert "attachAttempt(Landroid/app/Activity;I)V" not in bridge_text
+    assert "handleAttachMiss(Landroid/app/Activity;I)V" not in bridge_text
+    assert "Lapkagi/menu/MenuCompat;->resolveAttachRoot(Landroid/app/Activity;)Landroid/view/ViewGroup;" not in bridge_text
+    assert "Lapkagi/menu/MenuAttachRunnable;-><init>(Landroid/app/Activity;I)V" not in bridge_text
     assert "invoke-static {p0}, Lapkagi/menu/InAppMenuBridge;->ensureSystemOverlay(Landroid/content/Context;)V" not in install_block.group("body")
     assert "Grant Overlay Permission / Start Overlay" in service_text
     assert "Open Overlay Settings" in service_text
@@ -3537,7 +3543,7 @@ def test_runtime_menu_scaffold_uses_valid_new_task_flag_for_overlay_settings(tmp
                 }
             ],
         },
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
         backup_dir=tmp_path / "backups",
     )
 
@@ -3702,7 +3708,7 @@ def test_runtime_menu_drag_listeners_do_not_emit_duplicate_labels(tmp_path: Path
                 }
             ],
         },
-        overlay_mode="overlay_primary",
+        overlay_mode="system_overlay",
         backup_dir=tmp_path / "backups",
     )
 
