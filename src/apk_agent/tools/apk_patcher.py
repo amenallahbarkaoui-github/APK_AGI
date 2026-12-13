@@ -671,21 +671,8 @@ def run_smali_patches(
 # Flutter SSL binary patcher (pure Python — no r2pipe dependency)
 # ---------------------------------------------------------------------------
 
-# Hex signature bytes for ssl_verify_peer_cert across architectures
-_FLUTTER_HEX_PATTERNS: dict[str, list[bytes]] = {
-    "arm64": [
-        bytes.fromhex("".join("F00F1CF8F05001A9F05002A9".split())),
-        bytes.fromhex("".join("F04301D1FE6701A9F85F02A9F65703A9F44F04A9".split())),
-    ],
-    "arm": [
-        bytes.fromhex("".join("2DE9F040D0F80080814698F81800D0F8".replace(" ", ""))),
-    ],
-    "x86_64": [
-        bytes.fromhex("554157415641554154535049".replace(" ", "")),
-    ],
-}
-
-# Return-zero patches per architecture
+# Return-zero patches per architecture. The verify function is located from a
+# string reference, then these bytes overwrite that entry.
 _FLUTTER_RET0: dict[str, bytes] = {
     "arm64": bytes.fromhex("E0031F2AC0035FD6"),  # mov w0, wzr; ret
     "arm": bytes.fromhex("0000A0E31EFF2FE1"),     # mov r0, #0; bx lr
@@ -702,78 +689,131 @@ _ARCH_MAP: dict[str, str] = {
 
 
 def patch_flutter_ssl(apktool_dir: Path, backup_dir: Optional[Path] = None) -> dict:
-    """Patch libflutter.so to disable SSL certificate verification.
+    """Patch every libflutter.so verify entry found from a string reference.
 
-    Uses pure Python hex pattern matching — no radare2 or r2pipe needed.
-    Searches for ssl_verify_peer_cert function signature and patches it
-    to return 0 (verification success).
-
-    Returns dict with success status and details.
+    The entry is the ARM64 ADRP or x86_64 LEA that addresses
+    ``ssl_crypto_x509_session_verify_cert_chain`` or ``ssl_verify_peer_cert``.
+    That entry is overwritten with the existing return-0 sequence. If any ABI
+    is missing the reference, nothing is written and the engine version is
+    returned.
     """
-    lib_dir = apktool_dir / "lib"
+    from apk_agent.progress import check_cancelled
+    from apk_agent.tools.dart_aot import entry_can_accept_patch, locate_flutter_verify
+
+    lib_dir = Path(apktool_dir) / "lib"
+    failure: dict = {
+        "success": False,
+        "engine_version": "",
+        "architectures_patched": [],
+        "patches_applied": 0,
+        "details": [],
+        "errors": [],
+        "written": False,
+    }
     if not lib_dir.is_dir():
-        return {"success": False, "error": "No lib/ directory found — not a Flutter app or not decompiled"}
+        failure["error"] = "No lib/ directory found — not a Flutter app or not decompiled"
+        failure["errors"] = [failure["error"]]
+        return failure
 
-    # Find libflutter.so
-    found_path: Optional[Path] = None
-    found_arch: str = ""
-    for arch_dir_name in ("arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86"):
-        candidate = lib_dir / arch_dir_name / "libflutter.so"
-        if candidate.is_file():
-            found_path = candidate
-            found_arch = _ARCH_MAP.get(arch_dir_name, "")
-            break
+    order = ["arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86"]
+    extra = [child.name for child in sorted(lib_dir.iterdir()) if child.is_dir() and child.name not in order]
+    libraries: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for abi_dir in order + extra:
+        check_cancelled()
+        candidate = lib_dir / abi_dir / "libflutter.so"
+        if not candidate.is_file():
+            continue
+        key = str(candidate.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        libraries.append((abi_dir, candidate))
+    if not libraries:
+        failure["error"] = "libflutter.so not found in any architecture directory"
+        failure["errors"] = [failure["error"]]
+        return failure
 
-    if not found_path:
-        return {"success": False, "error": "libflutter.so not found in any architecture directory"}
+    engine_version = ""
+    plans: list[dict] = []
+    for abi_dir, library in libraries:
+        check_cancelled()
+        data = library.read_bytes()
+        located = locate_flutter_verify(data)
+        engine_version = engine_version or str(located.get("engine_version") or "")
+        if not located.get("success"):
+            failure["engine_version"] = engine_version
+            failure["error"] = located.get("error") or "verify string reference not found"
+            failure["errors"] = [failure["error"]]
+            failure["lib_path"] = str(library)
+            failure["architecture"] = abi_dir
+            return failure
+        abi = str(located.get("abi") or _ARCH_MAP.get(abi_dir, ""))
+        patch = _FLUTTER_RET0.get(abi)
+        if patch is None:
+            failure["engine_version"] = engine_version
+            failure["error"] = f"Unsupported architecture: {abi or abi_dir}"
+            failure["errors"] = [failure["error"]]
+            failure["lib_path"] = str(library)
+            return failure
+        allowed, reason = entry_can_accept_patch(data, int(located["offset"]), len(patch), abi)
+        if not allowed:
+            failure["engine_version"] = engine_version
+            failure["error"] = reason
+            failure["errors"] = [failure["error"]]
+            failure["lib_path"] = str(library)
+            return failure
+        plans.append({
+            "abi_dir": abi_dir,
+            "path": library,
+            "data": data,
+            "offset": int(located["offset"]),
+            "patch": patch,
+            "anchor": located.get("anchor") or "",
+        })
 
-    if found_arch not in _FLUTTER_HEX_PATTERNS:
-        return {"success": False, "error": f"Unsupported architecture: {found_arch}"}
-
-    # Read binary
-    data = bytearray(found_path.read_bytes())
-    original_data = bytes(data)
-
-    # Search for the ssl_verify_peer_cert signature
-    sig_patterns = _FLUTTER_HEX_PATTERNS[found_arch]
-    ret0_patch = _FLUTTER_RET0[found_arch]
-
-    offset = -1
-    matched_sig = ""
-    for sig in sig_patterns:
-        idx = data.find(sig)
-        if idx != -1:
-            offset = idx
-            matched_sig = sig.hex()
-            break
-
-    if offset == -1:
-        return {
-            "success": False,
-            "error": "ssl_verify_peer_cert signature not found in libflutter.so",
-            "architecture": found_arch,
-            "lib_path": str(found_path),
-            "hint": "The Flutter version may use a different signature pattern",
-        }
-
-    # Backup
-    if backup_dir:
-        bk = backup_dir / f"libflutter_{found_arch}.so.bak"
-        bk.parent.mkdir(parents=True, exist_ok=True)
-        bk.write_bytes(original_data)
-
-    # Patch: overwrite function entry with ret0
-    for i, b in enumerate(ret0_patch):
-        data[offset + i] = b
-
-    found_path.write_bytes(bytes(data))
+    details: list[dict] = []
+    written: list[dict] = []
+    try:
+        for plan in plans:
+            if backup_dir:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                backup = backup_dir / f"libflutter_{plan['abi_dir']}.so.bak"
+                backup.write_bytes(plan["data"])
+            updated = bytearray(plan["data"])
+            offset = int(plan["offset"])
+            updated[offset:offset + len(plan["patch"])] = plan["patch"]
+            plan["path"].write_bytes(bytes(updated))
+            written.append(plan)
+            details.append({
+                "arch": plan["abi_dir"],
+                "offset": f"0x{offset:x}",
+                "status": "patched",
+                "path": str(plan["path"]),
+                "anchor": plan["anchor"],
+            })
+    except Exception as exc:
+        for plan in written:
+            try:
+                plan["path"].write_bytes(plan["data"])
+            except OSError:
+                pass
+        failure["engine_version"] = engine_version
+        failure["error"] = f"Patch application failed: {exc}"
+        failure["errors"] = [failure["error"]]
+        return failure
 
     return {
         "success": True,
-        "lib_path": str(found_path),
-        "architecture": found_arch,
-        "offset": f"0x{offset:x}",
-        "signature": matched_sig[:32] + "...",
+        "engine_version": engine_version,
+        "architectures_patched": [item["arch"] for item in details],
+        "patches_applied": len(details),
+        "details": details,
+        "errors": [],
+        "written": True,
+        "lib_path": details[0]["path"] if details else "",
+        "architecture": details[0]["arch"] if details else "",
+        "offset": details[0]["offset"] if details else "",
         "patch": "ssl_verify_peer_cert → return 0 (always succeed)",
     }
 

@@ -109,12 +109,14 @@ def _route_sequence(route: dict[str, Any], *, objective: str) -> list[dict[str, 
 
     if route["name"] == "flutter_native_first":
         steps = [
-            ("analyze_native_libs", "Inventory Flutter runtime and libapp payloads first."),
-            ("analyze_native_re_core", "Recover ELF imports/exports/function anchors from libapp.so or companion libs."),
-            ("build_dart_aot_index", "Build a searchable anchor map for Flutter AOT payloads."),
-            ("locate_dart_aot_candidates", "Rank bounded candidate regions near business-logic strings."),
-            ("plan_native_patch_targets", "Pick the native patch windows before editing bytes."),
-            ("build_behavior_graph", "Correlate native route with recovered Java/network/state surfaces."),
+            ("discover_flutter_artifacts", "Find every ABI of libapp.so and libflutter.so, the kernel blob, asset manifests, and the engine version."),
+            ("recover_dart_snapshot", "Recover classes, functions, code ranges, and strings. Stop if the snapshot hash is unsupported."),
+            ("query_dart_snapshot", "Page through recovered names and strings, or call xrefs_dart_code for one function."),
+            ("xrefs_dart_code", "Resolve ARM64 ADRP/ADD string references and BL targets inside one function's code range."),
+            ("preview_dart_aot_patch", "Plan a length-preserving return_const patch at the recovered function entry."),
+            ("apply_dart_aot_patch", "Write that bounded patch to every ABI copy with the same snapshot hash and code bytes."),
+            ("search_native_code", "Inspect the Android embedding and JNI bridge after the snapshot path."),
+            ("apply_smali_patch", "Patch smali only for the Android embedding. The embedding is not the Dart app logic."),
         ]
     elif route["name"] == "unity_il2cpp_first":
         steps = [

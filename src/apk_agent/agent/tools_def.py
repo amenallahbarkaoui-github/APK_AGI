@@ -90,6 +90,10 @@ _CACHEABLE_TOOLS = frozenset({
     "analyze_dex_method_pressure",
     "map_dex_topology",
     "extract_dependency_graph",
+    "discover_flutter_artifacts",
+    "recover_dart_snapshot",
+    "query_dart_snapshot",
+    "xrefs_dart_code",
 })
 _TOOL_CACHE_MAX_ENTRIES = 200
 _TOOL_CACHE_MAX_BYTES = 50 * 1024 * 1024
@@ -9201,6 +9205,128 @@ def validate_dart_aot_patch(file_path: str, offset: int, expected_hex: str) -> s
 
 
 @tool
+def discover_flutter_artifacts(apktool_dir: str = "") -> str:
+    """Find every Flutter payload in a decompiled APK tree.
+
+    Reports each ABI copy of libapp.so and libflutter.so, kernel_blob.bin,
+    AssetManifest.bin, AssetManifest.json, isolate_snapshot_data,
+    vm_snapshot_data, the engine version, and the build kind. The build kind
+    is debug_kernel, release_aot, obfuscated_aot, or not_flutter. The full
+    printable-string list is written to outputs/dart_aot_index.json and is
+    not returned inline.
+
+    Args:
+        apktool_dir: Decompiled apktool directory. Empty uses the active project.
+
+    Returns: JSON with build_kind, engine_version, artifact paths, snapshot
+    hash, and the strings index path.
+    """
+    from apk_agent.tools.dart_aot import discover_flutter_artifacts as _discover
+
+    def _run():
+        directory = _resolve_project_path(apktool_dir) if apktool_dir.strip() else _project.apktool_dir
+        output = _project.outputs_dir / "dart_aot_index.json"
+        result = _discover(directory, output_path=output)
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
+
+    return _safe_call(_run, "discover_flutter_artifacts", _cache_hint=str(apktool_dir))
+
+
+@tool
+def recover_dart_snapshot(file_path: str) -> str:
+    """Recover classes, functions, code ranges, and strings from a Dart snapshot.
+
+    Parses a clustered snapshot in libapp.so, or library and class names from
+    kernel_blob.bin. An unknown snapshot hash returns support_level unsupported
+    and does not invent classes or functions. Kernel names are dill metadata
+    and are not file offsets in libapp.so.
+
+    Args:
+        file_path: libapp.so, kernel_blob.bin, or another snapshot payload.
+
+    Returns: JSON with support_level, features hash, classes, functions,
+    fields, code ranges, strings, and the obfuscation flag.
+    """
+    from apk_agent.tools.dart_aot import recover_dart_snapshot as _recover
+
+    def _run():
+        result = _recover(_resolve_project_path(file_path))
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
+
+    return _safe_call(_run, "recover_dart_snapshot", _cache_hint=str(file_path))
+
+
+@tool
+def query_dart_snapshot(
+    file_path: str,
+    query: str = "",
+    page: int = 1,
+    page_size: int = 25,
+) -> str:
+    """Filter a recovered Dart snapshot by class, function, field, or string.
+
+    Args:
+        file_path: Snapshot payload, usually libapp.so or kernel_blob.bin.
+        query: Substring matched against recovered names and strings.
+        page: 1-based page index.
+        page_size: Matches included in this page.
+
+    Returns: JSON with one page of matches plus spill_path for the full list.
+    """
+    from apk_agent.tools.dart_aot import query_dart_snapshot as _query
+
+    def _run():
+        digest = hashlib.sha256(f"{file_path}\0{query}".encode("utf-8")).hexdigest()[:12]
+        output = _project.outputs_dir / f"dart_snapshot_query_{digest}.json"
+        result = _query(
+            _resolve_project_path(file_path),
+            query=query,
+            page=page,
+            page_size=page_size,
+            output_path=output,
+        )
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
+
+    return _safe_call(
+        _run,
+        "query_dart_snapshot",
+        _cache_hint=f"{file_path}:{query}:{page}:{page_size}",
+    )
+
+
+@tool
+def xrefs_dart_code(file_path: str, function_offset: int, function_size: int = 0) -> str:
+    """Decode ARM64 string and call references inside one Dart function.
+
+    Finds ADRP/ADD pairs that address a string and BL call targets inside the
+    function's code range.
+
+    Args:
+        file_path: ELF library that contains the function, usually libapp.so.
+        function_offset: File offset of the function entry.
+        function_size: Byte length of the code range. 0 uses the size recovered
+            from the snapshot.
+
+    Returns: JSON with string references and branch-link targets.
+    """
+    from apk_agent.tools.dart_aot import xrefs_dart_code as _xrefs
+
+    def _run():
+        result = _xrefs(
+            _resolve_project_path(file_path),
+            function_offset,
+            function_size,
+        )
+        return _dump_tool_payload(result, ensure_ascii=False, indent=2, max_chars=20000)
+
+    return _safe_call(
+        _run,
+        "xrefs_dart_code",
+        _cache_hint=f"{file_path}:{function_offset}:{function_size}",
+    )
+
+
+@tool
 def patch_binary_strings(file_path: str, replacements_json: str) -> str:
     """Patch embedded strings in `.so`, `.dex`, `.bundle`, and similar files.
 
@@ -14864,6 +14990,10 @@ ALL_TOOLS = [
     preview_dart_aot_patch,
     apply_dart_aot_patch,
     validate_dart_aot_patch,
+    discover_flutter_artifacts,
+    recover_dart_snapshot,
+    query_dart_snapshot,
+    xrefs_dart_code,
     patch_binary_strings,
     plan_native_patch_targets,
     analyze_dex_method_pressure,
