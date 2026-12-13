@@ -160,6 +160,14 @@ def test_retry_classification_uses_status_codes_not_digit_substrings() -> None:
     assert provider.is_retryable_api_error("RemoteProtocolError: peer closed") is True
     assert provider.is_retryable_api_error("ReadTimeout: timed out") is True
     assert provider.is_retryable_api_error("connection error") is True
+    closed = httpx.ReadError(
+        "[WinError 10054] An existing connection was forcibly closed by the remote host"
+    )
+    assert provider.is_connection_lost_error(closed) is True
+    assert provider.is_retryable_api_error(closed) is True
+    wrapped = RuntimeError("stream failed")
+    wrapped.__cause__ = closed
+    assert provider.is_retryable_api_error(wrapped) is True
     assert provider.is_retryable_api_error("resource is not found") is False
     assert provider.is_retryable_api_error("tool_call_id is not found") is True
     assert provider.is_retryable_api_error(provider.LLMDeadlineExceeded("idle", 90)) is True

@@ -22,7 +22,11 @@ import click
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from apk_agent.config import AppConfig
-from apk_agent.llm.provider import is_quota_exhausted_error, is_retryable_api_error
+from apk_agent.llm.provider import (
+    is_connection_lost_error,
+    is_quota_exhausted_error,
+    is_retryable_api_error,
+)
 from apk_agent.parallelism import build_langgraph_run_config
 from apk_agent.session import (
     ActiveSession,
@@ -1409,6 +1413,12 @@ def _run_agent_turn(graph, graph_config: dict, user_input: str, project: Project
                     break
                 if isinstance(stream_error, KeyboardInterrupt):
                     _note_keyboard_interrupt(sigint_state)
+                    break
+                if is_connection_lost_error(stream_error):
+                    print_warning(
+                        "The provider closed the connection. "
+                        "Send your message again or /retry."
+                    )
                     break
                 _transient = is_retryable_api_error(stream_error)
                 if _transient and error_count < max_consecutive_errors and not saw_stream_event:

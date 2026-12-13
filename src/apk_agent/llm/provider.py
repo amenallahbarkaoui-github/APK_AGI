@@ -82,6 +82,37 @@ _RETRYABLE_API_MARKERS = (
     "readtimeout",
 )
 
+_CONNECTION_LOST_MARKERS = (
+    "forcibly closed",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "winerror 10054",
+    "winerror 10053",
+    "winerror 10060",
+    "readerror",
+    "peer closed",
+    "incomplete chunked read",
+    "server disconnected",
+    "connection error",
+)
+
+_CONNECTION_LOST_TYPE_NAMES = frozenset({
+    "ReadError",
+    "WriteError",
+    "ConnectError",
+    "NetworkError",
+    "RemoteProtocolError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "CloseError",
+    "ProtocolError",
+})
+
+_CONNECTION_LOST_WINERRORS = frozenset({10053, 10054, 10060})
+
 _OUTPUT_TOKEN_FLOOR = 1024
 _PROMPT_TOKEN_RESERVE = 2048
 _POLL_SLICE_SEC = 0.5
@@ -186,9 +217,37 @@ def _error_status_code(error: object) -> int | None:
     return None
 
 
+def _iter_error_chain(error: object):
+    seen: set[int] = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+
+
+def is_connection_lost_error(error: object) -> bool:
+    """Return True when the provider closed or reset the socket."""
+    for current in _iter_error_chain(error):
+        if isinstance(current, (ConnectionError, TimeoutError, BrokenPipeError)):
+            return True
+        winerror = getattr(current, "winerror", None)
+        if winerror in _CONNECTION_LOST_WINERRORS:
+            return True
+        module = type(current).__module__ or ""
+        if module.startswith(("httpx", "httpcore")) and type(current).__name__ in _CONNECTION_LOST_TYPE_NAMES:
+            return True
+        text = str(current).lower()
+        if any(marker in text for marker in _CONNECTION_LOST_MARKERS):
+            return True
+    return False
+
+
 def is_retryable_api_error(error: object) -> bool:
     """Return True only for transient API errors worth retrying."""
     if isinstance(error, LLMDeadlineExceeded):
+        return True
+    if is_connection_lost_error(error):
         return True
     err_str = str(error).lower()
     if is_quota_exhausted_error(err_str):

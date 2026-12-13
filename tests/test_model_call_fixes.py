@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
@@ -162,6 +163,28 @@ def test_agent_node_respects_retry_count(graph_env) -> None:
     assert elapsed < 12
     assert ("retrying model (1/1)", True) in phases
     assert _ai_messages(result)[-1].content.startswith("Model call failed:")
+
+
+def test_agent_node_retries_when_the_provider_closes_the_connection(graph_env, monkeypatch) -> None:
+    calls = {"n": 0}
+    aborts: list = []
+
+    def _boom(messages, count):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadError(
+                "[WinError 10054] An existing connection was forcibly closed by the remote host"
+            )
+        return AIMessage(content="resumed after reconnect")
+
+    monkeypatch.setattr(graph_mod, "_RETRY_BACKOFF_SEC", (0, 0, 0))
+    monkeypatch.setattr(graph_mod, "abort_llm", lambda llm: aborts.append(llm))
+    fake = _FakeLLM(invoke=_boom)
+    _install(graph_env, fake, llm_max_retries=1, llm_call_deadline_sec=5)
+    result = graph_env.agent_node(_state())
+    assert calls["n"] == 2
+    assert aborts == [fake]
+    assert _ai_messages(result)[-1].content == "resumed after reconnect"
 
 
 def test_non_retryable_error_is_not_retried(graph_env) -> None:

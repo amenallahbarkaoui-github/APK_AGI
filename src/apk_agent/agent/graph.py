@@ -55,9 +55,11 @@ from apk_agent.compactor import Compactor, count_message_tokens
 from apk_agent.config import AppConfig
 from apk_agent.llm.provider import (
     LLMCancelled,
+    abort_llm,
     budget_for_prompt,
     get_llm,
     invoke_with_deadline,
+    is_connection_lost_error,
     is_quota_exhausted_error,
     is_retryable_api_error,
     stream_with_deadlines,
@@ -1115,6 +1117,12 @@ def agent_node(state: AgentState) -> dict:
                 break
             if is_quota_exhausted_error(e):
                 logger.error("API quota exhausted — stopping retries: %s", str(e)[:160])
+            if is_connection_lost_error(e):
+                import apk_agent.agent.graph as _graph_self
+                raw = _graph_self._raw_llm if _graph_self._raw_llm is not None else _graph_self._llm_with_tools
+                if raw is not None:
+                    abort_llm(raw)
+                logger.warning("Provider closed the connection — retrying on a new socket: %s", str(e)[:160])
             if not is_retryable:
                 raise
             if attempt >= max_retries:

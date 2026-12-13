@@ -29,8 +29,10 @@ from apk_agent.agent.sub_agents import SUB_AGENT_CATALOG, SubAgentDef
 from apk_agent.agent.tools_def import ALL_TOOLS, set_tool_context
 from apk_agent.config import AppConfig
 from apk_agent.llm.provider import (
+    abort_llm,
     get_llm,
     invoke_with_deadline,
+    is_connection_lost_error,
     is_quota_exhausted_error,
     is_retryable_api_error,
 )
@@ -662,6 +664,11 @@ def _build_sub_agent_graph(agent_def: SubAgentDef, config: AppConfig, project: P
                             _m.tool_calls = [tc for tc in _m.tool_calls if tc.get("name")]
                 if is_quota_exhausted_error(e):
                     logger.error("Sub-agent API quota exhausted — stopping retries: %s", str(e)[:160])
+                if is_connection_lost_error(e):
+                    raw = _sub_llm_store.get("raw") or _sub_llm_store.get("llm")
+                    if raw is not None:
+                        abort_llm(raw)
+                    logger.warning("Sub-agent connection closed — retrying on a new socket: %s", str(e)[:160])
                 if not is_retryable or attempt >= max_retries:
                     raise
                 wait = 2 ** attempt * 3
