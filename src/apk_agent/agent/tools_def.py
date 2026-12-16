@@ -2244,7 +2244,7 @@ def _resolve_dir(directory: str | None, default: str = "jadx") -> Path:
     path_candidate = Path(d)
 
     # Bare path like "com/psiphon3" or "B2" — check all smali dirs + jadx sources
-    if not path_candidate.is_absolute():
+    if not _is_portable_absolute(path_candidate):
         for smali_d in _get_all_smali_dirs():
             test = smali_d / d
             if test.is_dir():
@@ -2255,7 +2255,7 @@ def _resolve_dir(directory: str | None, default: str = "jadx") -> Path:
             return jadx_sources
 
     p = path_candidate
-    if p.is_absolute():
+    if _is_portable_absolute(p):
         return _rebase_stale_absolute_path(p)
 
     # Try under decompiled/ first, then workspace root, then apktool subdir
@@ -2300,15 +2300,24 @@ def _resolve_across_smali_roots(path_value: str | Path) -> Path | None:
     return None
 
 
+def _is_portable_absolute(path: Path) -> bool:
+    """True for OS absolute paths and for Windows drive paths on any OS."""
+    if path.is_absolute():
+        return True
+    text = str(path).replace("\\", "/")
+    return len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] == "/"
+
+
 def _rebase_stale_absolute_path(path: Path) -> Path:
     """Rebase an absolute path from an old workspace/session onto the current project.
 
     Some tool calls may carry absolute paths from a previous workspace instance
     (for example an old `.../decompiled/apktool/...` tree). If that exact path no
     longer exists, try to preserve the relative tail and remap it into the
-    current project's apktool/jadx/decompiled roots.
+    current project's apktool/jadx/decompiled roots. Windows drive paths are
+    treated as absolute even when this process is not running on Windows.
     """
-    if not path.is_absolute() or path.exists() or _project is None:
+    if not _is_portable_absolute(path) or path.exists() or _project is None:
         return path
 
     normalized = str(path).replace("\\", "/")
@@ -2343,7 +2352,7 @@ def _rebase_stale_absolute_path(path: Path) -> Path:
 def _resolve_project_path(path_value: str) -> Path:
     """Resolve file or directory paths, including stale absolute paths."""
     p = Path(path_value)
-    if p.is_absolute():
+    if _is_portable_absolute(p):
         return _rebase_stale_absolute_path(p)
 
     resolved = _resolve_file(path_value)
@@ -2369,7 +2378,7 @@ def _resolve_file(file_path: str) -> Path:
     Also searches all smali_classesN/ dirs when the file is missing from smali/.
     """
     p = Path(file_path)
-    if p.is_absolute():
+    if _is_portable_absolute(p):
         return _rebase_stale_absolute_path(p)
 
     fpath = file_path.replace("\\", "/").lstrip("/")

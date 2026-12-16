@@ -161,6 +161,18 @@ def test_non_utf8_output_does_not_raise() -> None:
     assert "err" in result.stderr
 
 
+def _python_launcher(tmp_path: Path, script: Path, name: str) -> Path:
+    """A launcher the current OS can execute. Windows uses a .bat; POSIX uses a shell script."""
+    if os.name == "nt":
+        launcher = tmp_path / f"{name}.bat"
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        return launcher
+    launcher = tmp_path / name
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    launcher.chmod(0o755)
+    return launcher
+
+
 def test_aapt2_parser_finds_package_line_in_500_line_output(tmp_path: Path) -> None:
     script = tmp_path / "emit_badging.py"
     script.write_text(
@@ -175,8 +187,7 @@ def test_aapt2_parser_finds_package_line_in_500_line_output(tmp_path: Path) -> N
         ),
         encoding="utf-8",
     )
-    launcher = tmp_path / "aapt2.bat"
-    launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    launcher = _python_launcher(tmp_path, script, "aapt2")
     apk = tmp_path / "sample.apk"
     apk.write_bytes(b"apk")
 
@@ -216,8 +227,7 @@ def test_dump_resources_reads_match_outside_llm_tail(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    launcher = tmp_path / "aapt2.bat"
-    launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    launcher = _python_launcher(tmp_path, script, "aapt2")
     apk = tmp_path / "sample.apk"
     apk.write_bytes(b"apk")
 
@@ -278,6 +288,7 @@ def test_apktool_bat_with_jar_invokes_java_directly(tmp_path: Path, monkeypatch:
     assert spaced in result.command
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Running a .bat launcher requires Windows")
 def test_missing_jar_falls_back_to_bat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     marker = tmp_path / "bat_ran.txt"
     bat = tmp_path / "apktool.bat"
