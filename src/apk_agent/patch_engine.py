@@ -240,10 +240,11 @@ class PatchEngine:
         """Restore a file from its backup (undo all patches)."""
         target = self._find_target(target_file)
         normalized_target = target_file.replace("\\", "/").lstrip("/")
+        flat_target = normalized_target.replace("/", "_").replace("\\", "_")
         backup_candidates: list[Path] = [
             self.backup_dir / normalized_target,
-            self.backup_dir / normalized_target.replace("/", "_").replace("\\", "_"),
-            self.backup_dir / f"{normalized_target.replace('/', '_').replace('\\', '_')}.bak",
+            self.backup_dir / flat_target,
+            self.backup_dir / f"{flat_target}.bak",
         ]
 
         if target is not None:
@@ -252,10 +253,11 @@ class PatchEngine:
             except ValueError:
                 resolved_rel = ""
             if resolved_rel:
+                flat_resolved = resolved_rel.replace("/", "_").replace("\\", "_")
                 backup_candidates.extend([
                     self.backup_dir / resolved_rel,
-                    self.backup_dir / resolved_rel.replace("/", "_").replace("\\", "_"),
-                    self.backup_dir / f"{resolved_rel.replace('/', '_').replace('\\', '_')}.bak",
+                    self.backup_dir / flat_resolved,
+                    self.backup_dir / f"{flat_resolved}.bak",
                 ])
 
         backup_path = next((candidate for candidate in backup_candidates if candidate.is_file()), None)
